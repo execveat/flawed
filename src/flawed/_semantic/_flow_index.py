@@ -6,7 +6,7 @@ scan; on large repos this is the dominant Layer 3 cost.  Every query used to
 full edge list twice to check that the requested endpoints are present in the
 graph.  For a route handler with a large value-flow graph that work was
 repeated on *every one* of the (reads x effects) and (calls x args x reads)
-queries the comparative/gadget rules issue — including the tens of thousands of
+queries a rule sweep issues — including the tens of thousands of
 inference-gap queries that never even reach the BFS.
 
 ``FunctionFlowIndex`` precomputes those structures **once** for a fixed edge

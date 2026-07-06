@@ -38,8 +38,8 @@ def detect(kb: RepoView) -> Iterator[Finding]:
 ```
 
 This is the bundled `endpoints` rule (`src/flawed/_rules/endpoints.py`). The
-five rules under `src/flawed/_rules/` are deliberately small, neutral capability
-demos — read them as worked examples; they cover the main query surfaces.
+five rules under `src/flawed/_rules/` are deliberately small — read them as
+worked examples; they cover the main query surfaces.
 
 ### The decorator
 
@@ -79,9 +79,9 @@ Collections are immutable and chainable — `.where(predicate)`, `.first()`,
 
 ## Worked examples
 
-Each bundled rule demonstrates one query surface:
+Each bundled rule covers one query surface:
 
-| Rule | Capability shown |
+| Rule | Query surface |
 |------|------------------|
 | `endpoints` | route reconstruction: `kb.routes`, `route.endpoint/url_rule/methods/handler` |
 | `request-inputs` | request-input modelling: `scope.reads()` and the typed `InputSource` of each read |
@@ -318,7 +318,7 @@ lives in the type contracts under `src/flawed/`.
 
 ## Running your own rules
 
-The bundled rules are demos. Point the scanner at your own directory:
+The bundled rules are a small starting set. Point the scanner at your own directory:
 
 ```bash
 flawed scan TARGET --rules-dir /abs/path/to/myrules   # replaces the built-ins

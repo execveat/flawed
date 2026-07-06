@@ -1,12 +1,12 @@
 """Endpoint inventory -- reconstruct and list every HTTP route.
 
-A neutral capability report: enumerates the HTTP endpoints the engine
+A neutral inventory: enumerates the HTTP endpoints the engine
 reconstructed from framework registration patterns (route decorators, URL
 rules, blueprints/routers), each with its accepted methods, URL rule, handler,
 and route group. It reports what the analyzer sees and makes no judgement about
 any route.
 
-One of the default capability-demonstration rules shipped with the engine.
+One of flawed's built-in rules.
 """
 
 from __future__ import annotations

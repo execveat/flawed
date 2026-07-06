@@ -1,16 +1,16 @@
-"""Built-in detection rule library (the default).
+"""Built-in rules shipped with flawed (the default rule set).
 
-This package contains the full, maintained detection-rule library shipped
-with flawed (L0 gadgets through L4 ultra-specific rules). It is the default
-rule set: a bare ``flawed scan`` runs everything here. Rules are Python files
-discovered at runtime by the CLI rule-loading machinery — they are NOT
-imported as regular Python modules.
+This package holds flawed's built-in rules — endpoints, request inputs, route
+guards, type disagreements, and value flow — the ones that run when you run a
+bare ``flawed scan``. Rules are Python files discovered at runtime by the CLI
+rule-loading machinery — they are NOT imported as regular Python modules. To run
+your own rules instead, point ``--rules-dir`` (or the ``rules.paths``
+configuration) at a directory of rule modules.
 
 The ``"builtin"`` token in the ``rules.paths`` configuration resolves to this
-directory. The smaller, fast curated subset for quick iteration (``flawed scan
---smoke`` / the ``"smoke"`` token) is an id-manifest over this library — see
-:mod:`flawed._rules_smoke` — so its canonical entries cannot drift from the
-rules maintained here.
+directory. The fast ``--smoke`` set (the ``"smoke"`` token) is an id-manifest
+over these rules — see :mod:`flawed._rules_smoke` — so its entries cannot drift
+from the rules maintained here.
 """
 
 from __future__ import annotations

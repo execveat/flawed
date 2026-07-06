@@ -1,7 +1,7 @@
-"""Fire tests for the generic capability-demonstration rule core.
+"""Fire tests for flawed's built-in rules.
 
-These rules ship as the public engine's default ruleset -- neutral capability
-inventories, not vulnerability detectors. Rules 1-4 must produce findings on
+These are flawed's built-in rules -- neutral
+inventories of what the engine sees. Rules 1-4 must produce findings on
 real analyzed code (a committed fixture with routes, request reads, a guard,
 and an input->write flow). Rule 5 (type-checker disagreements) is a hermetic
 contract test in the stub style of ``test_r07a_conflicting_auth``: the

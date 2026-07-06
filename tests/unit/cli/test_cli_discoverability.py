@@ -120,7 +120,7 @@ def test_rules_json_is_stable_array() -> None:
     assert result.exit_code == 0
     payload = json.loads(result.output)
     assert isinstance(payload, list)
-    assert len(payload) == 5  # the built-in capability-demo core
+    assert len(payload) == 5  # the 5 built-in rules
     first = payload[0]
     assert set(first) >= {"rule_id", "severity", "description", "stem", "path"}
 

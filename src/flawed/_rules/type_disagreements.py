@@ -5,7 +5,7 @@ different concrete types for the same value. A neutral survey of the engine's
 type-disagreement signal (``flawed.disagreement``): it surfaces the
 inconsistency for review without classifying it as a defect.
 
-One of the default capability-demonstration rules shipped with the engine.
+One of flawed's built-in rules.
 """
 
 from __future__ import annotations

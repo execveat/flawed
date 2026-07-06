@@ -644,7 +644,7 @@ def dashboard_cmd(obj: _Ctx) -> None:
     multiple=True,
     type=click.Path(file_okay=False, path_type=Path),
     help=(
-        "Rule directory to scan (repeatable). Overrides the built-in library; "
+        "Rule directory to scan (repeatable). Overrides the built-in rules; "
         "point at a directory of rule modules to run your own."
     ),
 )
@@ -654,8 +654,8 @@ def dashboard_cmd(obj: _Ctx) -> None:
     "smoke",
     is_flag=True,
     help=(
-        "Run only the fast curated smoke rule set instead of the full built-in "
-        "library (quick iteration / CI smoke runs). Ignored if --rules-dir is given."
+        "Run a fast subset of the built-in rules "
+        "(quick iteration / CI smoke runs). Ignored if --rules-dir is given."
     ),
 )
 @click.option(
@@ -849,8 +849,8 @@ def scan_cmd(
 
     \b
     TARGET is a filesystem path. Use ``.`` to scan the current directory.
-    The full built-in rule library runs by default; use --smoke for the fast
-    curated subset, or --rules-dir to run your own rule modules.
+    The built-in rules run by default; use --smoke for a fast subset, or
+    --rules-dir to run your own rule modules.
 
     \b
     Exit codes (CI-friendly; --fail-on governs 1 independently of display):
@@ -863,7 +863,7 @@ def scan_cmd(
     \b
     Examples:
       flawed scan .                      Scan the current directory
-      flawed scan . --smoke              Fast curated subset (CI smoke / iteration)
+      flawed scan . --smoke              Fast subset of the built-in rules (CI / iteration)
       flawed scan . -i "value-*"         Only rules whose id matches value-*
       flawed scan . --json > out.json    Machine-readable findings
       flawed scan . --sarif > out.sarif  SARIF 2.1.0 for code scanning

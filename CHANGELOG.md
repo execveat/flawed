@@ -4,6 +4,8 @@ All notable changes to flawed are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
 ## [0.7.2] - 2026-06-07
 
 ### Added
@@ -78,6 +80,7 @@ Initial public release — flawed as a Python library.
   conservative (a negative means "not proven", never "provably safe").
 - Per-repository Layer 1 index caching, so repeat runs skip extraction.
 
+[Unreleased]: https://github.com/execveat/flawed/compare/v0.7.2...HEAD
 [0.7.2]: https://github.com/execveat/flawed/releases/tag/v0.7.2
 [0.7.1]: https://github.com/execveat/flawed/releases/tag/v0.7.1
 [0.7.0]: https://github.com/execveat/flawed/releases/tag/v0.7.0

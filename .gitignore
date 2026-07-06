@@ -40,5 +40,3 @@ AGENTS.override.md
 # Agent scratch, caches, results
 local/
 
-# Task backlog
-plan/

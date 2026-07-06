@@ -163,7 +163,7 @@ def test_builtin_library_still_loads(caplog) -> None:
         "type-disagreements",
     ):
         assert known in ids
-    assert len(ids) == 5  # the built-in library is the capability-demo core
+    assert len(ids) == 5  # the 5 built-in rules
     # Built-in discovery must NOT emit the empty-dir warning.
     assert not any(
         r.name == "flawed.rules" and "no rule files" in r.message for r in caplog.records

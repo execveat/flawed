@@ -17,6 +17,9 @@ permissions:
 jobs:
   build:
     name: Build & validate distributions
+    # Guard: PyPI trusted publishing is bound to execveat/flawed's repo
+    # identity, so this workflow stays inert in any other clone or mirror.
+    if: github.repository == 'execveat/flawed'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
     from flawed.repo import RepoView
 
-DEMO_RULES = "src/flawed/_rules"
+BUILTIN_RULES = "src/flawed/_rules"
 
 
 class _NoopLock:
@@ -66,7 +66,7 @@ def _scan(target: Path, data_dir: Path) -> Result:
             str(target),
             "--semantic",
             "--rules-dir",
-            DEMO_RULES,
+            BUILTIN_RULES,
             "--output-format",
             "json",
             "--fail-on",

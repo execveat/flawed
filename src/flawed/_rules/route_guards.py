@@ -5,7 +5,7 @@ authorization, CSRF, schema validation, rate limiting, ...) the engine
 recognised on the route and its lifecycle hooks. A neutral inventory of what
 is present: it does not flag absences or judge coverage.
 
-One of the default capability-demonstration rules shipped with the engine.
+One of flawed's built-in rules.
 """
 
 from __future__ import annotations

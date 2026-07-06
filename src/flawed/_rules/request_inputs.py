@@ -2,10 +2,10 @@
 
 For every route, reports which request containers (query string, form body,
 JSON body, path parameters, headers, ...) the reachable handler code reads
-from, and how many reads of each. A neutral capability report on the engine's
+from, and how many reads of each. A neutral report on the engine's
 request-input modelling -- not a judgement about any read.
 
-One of the default capability-demonstration rules shipped with the engine.
+One of flawed's built-in rules.
 """
 
 from __future__ import annotations

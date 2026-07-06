@@ -135,7 +135,7 @@ def test_builtin_example_rules_import_as_detectors() -> None:
 
 
 def test_default_resolves_full_rule_library() -> None:
-    """The bare default resolves the built-in capability-demo core."""
+    """The bare default resolves the 5 built-in rules."""
     config = ResolvedConfig()
 
     rule_files = discover_rule_files(config)
@@ -365,7 +365,7 @@ def test_rules_paths_flag_adds_path_column() -> None:
 
     summary = RuleSummary(
         rule_id="x01-demo",
-        description="A demo rule.",
+        description="A test rule.",
         severity=Severity.HIGH,
         path=Path("/tmp/x01_demo.py"),
     )

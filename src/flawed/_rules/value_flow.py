@@ -5,7 +5,7 @@ operation (a write, an outbound call, ...) elsewhere in the reachable code,
 following the engine's cross-procedure value-flow analysis. A neutral trace of
 how data moves through the code: it does not classify any flow as unsafe.
 
-One of the default capability-demonstration rules shipped with the engine.
+One of flawed's built-in rules.
 """
 
 from __future__ import annotations

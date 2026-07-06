@@ -1,4 +1,4 @@
-"""CLI scan pipeline coverage for executing the shipped demo rules."""
+"""CLI scan pipeline coverage for executing the shipped built-in rules."""
 
 from __future__ import annotations
 
@@ -28,14 +28,14 @@ if TYPE_CHECKING:
     ],
 )
 @pytest.mark.slow
-def test_scan_pipeline_runs_representative_demo_rules(
+def test_scan_pipeline_runs_representative_builtin_rules(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     flask_basic: RepoView,
     rule_id: str,
     summary_fragment: str,
 ) -> None:
-    """Each shipped demo rule should run through scan, not only direct calls."""
+    """Each shipped built-in rule should run through scan, not only direct calls."""
     _patch_scan_prerequisites(monkeypatch, flask_basic)
 
     result = CliRunner().invoke(
@@ -50,7 +50,7 @@ def test_scan_pipeline_runs_representative_demo_rules(
             rule_id,
             "--output-format",
             "json",
-            # The demo rules declare INFO severity; --fail-on info makes
+            # The built-in rules declare INFO severity; --fail-on info makes
             # "any finding -> exit 1" explicit under the FLAW-147 threshold
             # contract.
             "--fail-on",
@@ -93,7 +93,7 @@ def test_scan_pipeline_default_rule_set_runs_without_rule_errors(
             "--semantic",
             "--output-format",
             "json",
-            # The default demo rule set is INFO severity; --fail-on info keeps
+            # The default built-in rule set is INFO severity; --fail-on info keeps
             # the "finding present -> exit 1" contract explicit here.
             "--fail-on",
             "info",
@@ -131,7 +131,7 @@ def test_scan_profile_writes_structured_report_without_replacing_findings_json(
             "json",
             "--profile",
             str(report_path),
-            # The demo rules declare INFO severity; --fail-on info keeps the
+            # The built-in rules declare INFO severity; --fail-on info keeps the
             # "finding present -> exit 1" contract explicit here.
             "--fail-on",
             "info",

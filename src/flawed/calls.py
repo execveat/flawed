@@ -132,7 +132,7 @@ class CallSite:
 
         ``target_expression`` is the canonical field name.  ``expression``
         keeps call sites aligned with other evidence facts and existing
-        example rules.
+        built-in rules.
         """
         return self.target_expression
 
