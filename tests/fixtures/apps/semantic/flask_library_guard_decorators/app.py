@@ -5,7 +5,7 @@ Flask-HTTPAuth (``@basic_auth.login_required`` / ``@token_auth.login_required``
 on ``HTTPBasicAuth()`` / ``HTTPTokenAuth()`` instances) are authorization /
 authentication guards whose wrapper bodies live in the third-party library, not
 in the repo -- so the call-graph auth-inference pass cannot trace their
-``abort()`` / redirect the way it does project-local ``@admins_only``.
+``abort()`` / redirect the way it does project-local ``@require_admin``.
 Recognition must instead come from the provider ``SecurityCheckPattern`` matched
 through the decorator's *receiver type* (``allows`` -> ``flask_allows.Allows``,
 ``basic_auth`` -> ``flask_httpauth.HTTPBasicAuth``).

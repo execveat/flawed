@@ -452,7 +452,7 @@ def _convert_claim_container_match(
     ``userinfo.get("email")`` on a parameter it received surfaces the claim. This
     mirrors the real federated-identity idiom where the token exchange and the
     claim reads live in different functions (a callback delegating to a
-    ``create_or_update_sso_user(userinfo)`` helper). Propagation follows call
+    ``upsert_sso_account(userinfo)`` helper). Propagation follows call
     arguments transitively, guarded by a ``(function, container)`` visited set so
     recursion and shared helpers terminate.
     """

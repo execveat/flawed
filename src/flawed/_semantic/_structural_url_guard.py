@@ -75,7 +75,7 @@ _STRUCTURAL_GUARD_PROVENANCE = Provenance(
 
 _STRUCTURAL_GUARD_DESCRIPTION = (
     "Shape-recognised URL-safety guard: validates the redirect target against a "
-    "host/scheme allow-list (name-independent; see FLAW-186)."
+    "host/scheme allow-list (name-independent)."
 )
 
 _SAFE_SINK_KINDS = ("OPEN_REDIRECT",)

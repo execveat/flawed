@@ -798,7 +798,7 @@ def dashboard_cmd(obj: _Ctx) -> None:
     default=True,
     show_default=True,
     help="Reuse persisted per-rule results when the engine, rules, and target "
-    "are unchanged (FLAW-137). See `flawed cache status|clear`.",
+    "are unchanged. See `flawed cache status|clear`.",
 )
 @click.option(
     "--refresh",
@@ -1516,7 +1516,7 @@ def _format_bytes(n: int) -> str:
 
 @cli.group("cache", context_settings=_CONTEXT_SETTINGS)
 def cache_group() -> None:
-    """Inspect and clear the persisted results cache (FLAW-137)."""
+    """Inspect and clear the persisted results cache."""
 
 
 @cache_group.command("status", context_settings=_CONTEXT_SETTINGS)

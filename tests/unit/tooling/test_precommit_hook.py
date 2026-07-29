@@ -1,4 +1,4 @@
-"""Guards the version-controlled pre-commit hook (FLAW-167).
+"""Guards the version-controlled pre-commit hook.
 
 The hook used to live only in ``.git/hooks/`` — untracked, so a fresh clone or
 a hook reinstall silently lost it (and, after FLAW-163, lost the ``uv run``

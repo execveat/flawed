@@ -75,13 +75,13 @@ class TestLifecycleHooks:
         assert routes
         for route in routes:
             hook_names = {fn.name for fn in route.lifecycle_hooks}
-            assert "csrf_exempt_for_api_tokens" in hook_names
+            assert "csrf_exempt_for_api_keys" in hook_names
 
     def test_hooks_are_navigable_functions(self, flask_csrf_lifecycle: RepoViewProto) -> None:
         route = next(iter(flask_csrf_lifecycle.routes))
-        hook = next(fn for fn in route.lifecycle_hooks if fn.name == "csrf_exempt_for_api_tokens")
+        hook = next(fn for fn in route.lifecycle_hooks if fn.name == "csrf_exempt_for_api_keys")
         # A real Function: its own body is queryable.
-        assert hook.fqn.endswith("csrf_exempt_for_api_tokens")
+        assert hook.fqn.endswith("csrf_exempt_for_api_keys")
         assert hook.body is not None
 
     def test_hooks_are_always_a_tuple_of_functions(self, flask_basic: RepoViewProto) -> None:

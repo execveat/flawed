@@ -573,7 +573,7 @@ def load_index_from_artifacts(
     if functions and not cfg_path.exists():
         raise CorruptCacheError(
             f"{_CFG_ARTIFACT}: absent from a non-empty index cache "
-            "(stale pre-FLAW-118 artifacts); re-extraction required"
+            "(stale artifacts from an older engine version); re-extraction required"
         )
     cfgs, _cfg_files = _read_cfgs(cfg_path)
     dominance_graphs, _dom_errors = _build_dominance_graphs(cfgs)

@@ -96,6 +96,10 @@ install-hooks` copies it into the repository's git hooks directory (idempotent,
 and worktree-aware). Edit the tracked file and reinstall — never edit the copy
 under `.git/hooks/` directly.
 
+Run tests through `mise run test` (or `mise run check`) rather than invoking
+`pytest` directly: `tools/quality.py` owns the pytest flags, the testmon
+selection and the slow-test deselection.
+
 ## Configuration
 
 Global config: `~/.config/flawed/config.yaml`

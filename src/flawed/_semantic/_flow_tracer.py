@@ -83,7 +83,7 @@ class FlowQueryCounter:
       so a rule's delta reflects the *new* (uncached) flow work it triggered —
       the meaningful per-rule budget signal.
     * ``bfs_count`` counts real BFS traversals (``FunctionFlowIndex.bfs_path``
-      calls), the dominant cost the FLAW-106 profiling identified (g071's ~25k
+      calls), the dominant cost the FLAW-106 profiling identified (one rule's ~25k
       provenance traversals). A query that short-circuits on a missing node or
       an empty function never reaches BFS, so ``bfs_count <= flow_query_count``
       is the expected shape and a high ratio flags an expensive rule.

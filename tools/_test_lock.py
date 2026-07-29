@@ -1,6 +1,6 @@
 """Advisory lock that serializes the pytest step across concurrent runs in one checkout.
 
-Multiple agents share a single checkout; two concurrent pytest runs corrupt
+Several processes may share one checkout; two concurrent pytest runs corrupt
 testmon's ``.testmondata`` (SQLite) and clobber ``local/test-results.json``. This
 serializes *only* the pytest step — the other gate steps use self-healing caches
 (mypy/grimp rebuild on corruption), so they stay unlocked and parallel-friendly.

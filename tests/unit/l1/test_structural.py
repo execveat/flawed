@@ -190,9 +190,7 @@ class TestNamespacePackageResolution:
         (src / "models").mkdir(parents=True)
         (src / "models" / "__init__.py").write_text("")
         (src / "models" / "user.py").write_text("class User:\n    pass\n")
-        (src / "utils" / "token_auth.py").write_text(
-            "def is_token_authenticated():\n    return True\n"
-        )
+        (src / "utils" / "api_keys.py").write_text("def has_api_key():\n    return True\n")
         (src / "app.py").write_text(
             textwrap.dedent(
                 """\
@@ -200,9 +198,9 @@ class TestNamespacePackageResolution:
 
 
                 def before_request():
-                    from src.utils.token_auth import is_token_authenticated
+                    from src.utils.api_keys import has_api_key
 
-                    return is_token_authenticated()
+                    return has_api_key()
                 """
             )
         )
@@ -225,9 +223,9 @@ class TestNamespacePackageResolution:
         )
         assert (
             _module_fqn_for_path(
-                tmp_path / "src" / "utils" / "token_auth.py", tmp_path, namespace_roots
+                tmp_path / "src" / "utils" / "api_keys.py", tmp_path, namespace_roots
             )[0]
-            == "src.utils.token_auth"
+            == "src.utils.api_keys"
         )
 
     def test_project_local_imports_resolve_without_root_init(self, tmp_path: Path) -> None:
@@ -236,7 +234,7 @@ class TestNamespacePackageResolution:
 
         fqns = {function.fqn for function in out.functions}
         assert "src.app.before_request" in fqns
-        assert "src.utils.token_auth.is_token_authenticated" in fqns
+        assert "src.utils.api_keys.has_api_key" in fqns
 
         gap_messages = [
             error.message
@@ -252,7 +250,7 @@ class TestNamespacePackageResolution:
         edges = {(edge.caller_fqn, edge.callee_fqn): edge.resolution for edge in out.call_edges}
         key = (
             "src.app.before_request",
-            "src.utils.token_auth.is_token_authenticated",
+            "src.utils.api_keys.has_api_key",
         )
         assert key in edges
         assert edges[key] is ResolutionStatus.RESOLVED

@@ -388,8 +388,8 @@ def flask_intra_provenance() -> RepoView:
 def flask_custom_guard_decorator() -> RepoView:
     """Analyze the semantic/flask_custom_guard_decorator fixture (FLAW-273a).
 
-    Custom auth-guard decorators imported cross-module (the ``admins_only``
-    / ``authed_only`` decorator shape).  ``@admins_only`` enforces BOTH authorization
+    Custom auth-guard decorators imported cross-module (the ``require_admin``
+    / ``require_login`` decorator shape).  ``@require_admin`` enforces BOTH authorization
     (``abort(403)``) and authentication (login redirect); the call-graph
     inference must expose both categories through ``scope.checks()`` so a
     coverage rule needing the previously-dropped category stops false-flagging

@@ -4,7 +4,7 @@ Regression guard for FLAW-280. Routes nested in a factory function must each
 locate on their OWN ``@app.route`` decorator line — they must NOT collapse onto a
 single shared line. Historically every nested route anchored onto the
 ``@login_manager.unauthorized_handler`` decorator immediately preceding them
-(reproduced on a real Flask app ``flask_app.py:614``: 15 distinct route
+(reproduced on a real Flask app: 15 distinct route
 findings all mis-located to line 614, destroying navigability).
 
 The collapse was a *route location-attribution* defect, not the L1

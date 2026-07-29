@@ -7,7 +7,7 @@ through the existing ``scope.checks()`` API:
 
 **Custom auth decorators** (DISC-090) — the engine's biggest decorator-level
 FP driver (~240 false positives) was its inability to recognize
-project-specific decorators like ``@authed_only``, ``@admins_only``,
+project-specific decorators like ``@require_login``, ``@require_admin``,
 ``@require_permission("admin")``.  Two-pass:
   Pass 1 — **Call-graph tracing** (high confidence): a decorator's inner
     function calls ``abort(401/403)``, redirects to a login URL, or
@@ -480,7 +480,7 @@ def _classify_call_edges(
     """Collect every auth category the call edges enforce.
 
     A single decorator commonly enforces BOTH categories — e.g. an
-    ``admins_only``-style guard that ``abort(403)``s non-admins (AUTHORIZATION) *and* redirects
+    ``require_admin``-style guard that ``abort(403)``s non-admins (AUTHORIZATION) *and* redirects
     anonymous users to login (AUTHENTICATION).  Returning only the first match
     (the historical behaviour) dropped the second category, so a coverage rule
     needing the dropped one (e.g. a SESSION write needs AUTHENTICATION) then

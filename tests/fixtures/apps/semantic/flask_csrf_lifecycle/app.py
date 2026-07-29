@@ -1,7 +1,7 @@
 """Flask app: lifecycle CSRF-exemption pattern.
 
 A ``before_request`` hook gates ``csrf.exempt(view_func)`` on a
-*presence-only* token helper (``is_token_authenticated()``), so a single
+*presence-only* token helper (``has_api_key()``), so a single
 request-time mutation permanently disables CSRF for whichever endpoint is
 being dispatched.  Because the hook runs for every route, the mutation
 appears in every route's ``full_stack`` -- this is the lifecycle "flood"
@@ -26,11 +26,11 @@ csrf = CSRFProtect()
 csrf.init_app(app)
 
 
-def extract_token_from_request():
+def read_api_key():
     """Resolve a token-shaped value from several request containers.
 
     Presence-only: it does not hash, look up, validate expiry, or bind a
-    user.  Mirrors a real-world ``extract_token_from_request`` idiom.
+    user.
     """
     return (
         request.headers.get("Authorization")
@@ -39,17 +39,17 @@ def extract_token_from_request():
     )
 
 
-def is_token_authenticated():
+def has_api_key():
     """Return True when *any* token-shaped value is present.
 
     This is the weak presence gate: it conflates "a token-shaped value
     exists" with "the request is authenticated".
     """
-    return extract_token_from_request() is not None
+    return read_api_key() is not None
 
 
 @app.before_request
-def csrf_exempt_for_api_tokens():
+def csrf_exempt_for_api_keys():
     """Lifecycle hook: exempt the dispatched view from CSRF on token presence.
 
     ``csrf.exempt(view_func)`` mutates the view function's CSRF state
@@ -57,7 +57,7 @@ def csrf_exempt_for_api_tokens():
     (including browser sessions from other users) skip CSRF for that
     endpoint.  Gated only on presence, not validity.
     """
-    if is_token_authenticated():
+    if has_api_key():
         view_func = app.view_functions[request.endpoint]
         csrf.exempt(view_func)
 

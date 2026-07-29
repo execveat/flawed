@@ -1,4 +1,4 @@
-"""Path parent + secondary request-ID IDOR fixtures for g073 (FLAW-109).
+"""Path parent + secondary request-ID IDOR fixtures (FLAW-109).
 
 Each route loads the path resource ``recording_id`` scoped to the authenticated
 ``current_user`` (correct), then reads a secondary ``template_id`` from a request
@@ -32,7 +32,7 @@ class Template(db.Model):
 
 @app.route("/recordings/<recording_id>/transcript")
 @login_required
-def download_transcript_with_template(recording_id):
+def download_export_with_template(recording_id):
     """UNSAFE — secondary ``template_id`` from the query string, loaded unscoped."""
     Recording.query.filter_by(id=recording_id, owner=current_user).first()
     template_id = request.args.get("template_id")

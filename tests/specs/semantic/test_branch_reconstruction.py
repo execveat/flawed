@@ -91,7 +91,7 @@ class TestInterproceduralConditionOperands:
     resolves ``derived_from(InputSource)`` back to the originating request read.
     Before FLAW-117 the ``conditions()`` lifter built eager, flow-context-free
     operand handles anchored at the *use* site, so this returned ``False`` — a
-    silent false negative on the FLAW-104 r02c/g012 ``conditions()`` arm for the
+    silent false negative on the FLAW-104 ``conditions()`` arm for the
     interprocedural branch shape.
     """
 

@@ -3,7 +3,7 @@
 A method-style transform (``email.lower()``) must expose its receiver (``email``)
 as a :class:`~flawed.flow.ValueHandle`, so a rule can trace the subject's
 provenance and correlate two transforms of the same input via ``shares_origin``
--- the primitive g040 (FLAW-185) consumes instead of brittle subject-string
+-- the primitive receiver-aware rules (FLAW-185) consume instead of brittle subject-string
 matching.
 
 Fixture: tests/fixtures/apps/semantic/flask_intra_provenance/ (session-scoped).

@@ -69,7 +69,7 @@ class ConcreteStructuralCondition(Condition):
     the use site carries no value-flow node.  Before FLAW-117 these operands
     were eager bare handles anchored at the use site, so branch-condition
     ``derived_from`` queries silently returned ``False`` for the interprocedural
-    shape (a false negative on the FLAW-104 r02c/g012 ``conditions()`` arm).
+    shape (a false negative on the FLAW-104 ``conditions()`` arm).
     """
 
     _operator: str | None = None

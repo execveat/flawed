@@ -62,7 +62,7 @@ def test_nested_routes_have_distinct_locations(factory_decorator_routes: RepoVie
 def test_routes_do_not_anchor_on_preceding_decorator(
     factory_decorator_routes: RepoView,
 ) -> None:
-    """The real app's ``flask_app.py:614`` was the ``@login_manager.unauthorized_handler`` line
+    """In the real app, the culprit was the ``@login_manager.unauthorized_handler`` line
     that all nested routes wrongly collapsed onto. No route may anchor there."""
     repo = factory_decorator_routes
     unauth = next(f for f in repo.functions if f.name == "unauthorized_handler")

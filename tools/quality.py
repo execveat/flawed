@@ -7,7 +7,6 @@ a thin caller with no independent check logic:
 - ``mise run test  [-- PATHS] [-- --all]``  -> ``python -m tools.quality --tests-only [PATHS]``
 - ``mise run fix``                          -> ``python -m tools.quality --format-only``
 - the git ``pre-commit`` hook               -> ``python -m tools.quality --staged``
-- on-save (``agent-hooks``) nudge           -> ``python -m tools.quality <file> --no-format``
 
 It owns its OUTPUT: each tool is run with captured / machine-readable output
 (ruff ``--output-format json``, the pytest json report), and this module emits one
@@ -478,8 +477,8 @@ def _run_tests(scope: Scope) -> CheckResult:
         "--json-report",
         f"--json-report-file={report}",
         # full report (not --json-report-summary): keeps per-test setup/call/teardown
-        # durations so `mise run test-profile` can split fixture-build vs test-body time.
-        # The `summary` key is still present, so _summarize_pytest / test_report are unaffected.
+        # durations so fixture-build and test-body time can be told apart.
+        # The `summary` key is still present, so _summarize_pytest is unaffected.
     ]
     if not scope.include_slow:
         argv += ["-m", "not slow"]

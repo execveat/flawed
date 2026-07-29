@@ -16,7 +16,7 @@ the routes it decorates as 'missing auth'.
 
 The wrapper body lives in the third-party library, not in the analyzed repo, so
 the call-graph auth-inference pass cannot trace its ``abort``/``401`` the way it
-does a project-local ``@admins_only``; provider recognition through the receiver
+does a project-local ``@require_admin``; provider recognition through the receiver
 type is the only sound signal.  Because a ``SecurityCheckPattern`` matches by
 resolved FQN only (no bare-name escape hatch), a ``login_required`` method on a
 non-HTTPAuth object resolves to a different receiver FQN and is never matched --

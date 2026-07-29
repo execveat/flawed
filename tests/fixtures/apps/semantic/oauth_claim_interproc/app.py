@@ -1,6 +1,6 @@
 """Interprocedural OAuth/OIDC userinfo-claim input reads (FLAW-203).
 
-Mirrors a real federated-identity idiom (an ``auth/sso.py`` callback): the
+Models a federated-identity idiom (an SSO callback): the
 callback route exchanges the auth code for a token and passes the ``userinfo``
 claims container into a helper, which reads the ``email``/``sub`` claims off its
 *parameter*. The claim source must propagate across the call boundary so
@@ -24,7 +24,7 @@ def sink(value):  # noqa: ANN001, ANN201 - fixture observation point
     return value
 
 
-def create_or_update_sso_user(userinfo):  # noqa: ANN001, ANN201 - fixture helper
+def upsert_sso_account(userinfo):  # noqa: ANN001, ANN201 - fixture helper
     # ``userinfo`` is the claims container, received as a parameter from the
     # caller — each keyed read off it must be a ProviderClaim input read.
     email = userinfo.get("email")
@@ -44,4 +44,4 @@ def callback():  # noqa: ANN201 - fixture handler
     token = provider.authorize_access_token()
     # The claims sub-container is passed across a call boundary; the helper's
     # reads off its parameter must still be attributed to the claim source.
-    return create_or_update_sso_user(token["userinfo"])
+    return upsert_sso_account(token["userinfo"])

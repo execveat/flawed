@@ -1,11 +1,11 @@
-"""Custom auth-guard decorators mirroring a real app's ``admins_only``/``authed_only``.
+"""Custom auth-guard decorators in the common ``require_admin``/``require_login`` shape.
 
 These are project-defined decorators whose nested wrapper enforces auth via
 ``abort(403)`` and/or a login redirect -- exactly the shape the call-graph
 auth-inference pass (``_pass1_call_graph``) is designed to recognize as a
 guard.  Defined in a *separate module* from the routes so the route-site
 decorator FQN must resolve across a cross-module import
-(``from .decorators import admins_only``), reproducing a real app's
+(``from .decorators import require_admin``), reproducing the usual
 cross-module guard-decorator import.
 """
 
@@ -18,9 +18,9 @@ def is_admin():
     return bool(session.get("admin"))
 
 
-def admins_only(f):
+def require_admin(f):
     @wraps(f)
-    def admins_only_wrapper(*args, **kwargs):
+    def require_admin_wrapper(*args, **kwargs):
         if is_admin():
             return f(*args, **kwargs)
         else:
@@ -29,15 +29,15 @@ def admins_only(f):
             else:
                 return redirect(url_for("auth.login", next=request.full_path))
 
-    return admins_only_wrapper
+    return require_admin_wrapper
 
 
-def authed_only(f):
+def require_login(f):
     @wraps(f)
-    def authed_only_wrapper(*args, **kwargs):
+    def require_login_wrapper(*args, **kwargs):
         if session.get("id"):
             return f(*args, **kwargs)
         else:
             return redirect(url_for("auth.login", next=request.full_path))
 
-    return authed_only_wrapper
+    return require_login_wrapper

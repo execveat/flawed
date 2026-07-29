@@ -292,7 +292,7 @@ class TestCheckSelectors:
         """Flask-Bcrypt's ``bcrypt.check_password_hash(...)`` is an instance
         method on a ``Bcrypt()`` object, so it has no resolvable library FQN.
         ``Crypto.compare()`` must still recognize it by name/expression
-        (FLAW-174) so credential-check consumers (g016, r02e/u004, ...) see it.
+        (FLAW-174) so credential-check consumers see it.
         """
         from flawed.checks import Crypto
 

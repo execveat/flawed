@@ -10,9 +10,7 @@ swappable. Importing ribrarian anywhere else is a layering defect.
 it to decide whether the ``-r/--ribrarian`` selector flag exists at all.
 
 Intentional optional integration — do not "clean up" the guarded import, the
-``HAS_RIBRARIAN`` flag, or the ``-r`` wiring as dead code. Full rationale (why it is
-absent from ``pyproject``/``uv.lock``, how it is injected at install time, and the
-gate allowlist in ``tools/check_runtime_deps.py``).
+``HAS_RIBRARIAN`` flag, or the ``-r`` wiring as dead code.
 
 Fail-loud, never fail-open (flawed priority #1 — no silent false negatives):
 

@@ -412,7 +412,7 @@ class SessionValue(InputSource):
     Whether a given session value is externally influenceable is a provider/rule
     judgement (a session populated from a request value is tainted); giving it
     its own source type keeps that decision explicit rather than collapsing it
-    into the untrusted-input taxonomy. See ``docs/design`` and FLAW-230 for the
+    into the untrusted-input taxonomy. FLAW-230 records the
     emission decision (these reads are not yet surfaced into the wildcard
     :meth:`~flawed.scopes.CodeScope.reads` stream).
 

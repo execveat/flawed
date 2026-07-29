@@ -7,7 +7,7 @@ deadline sets ``metrics.incomplete = True`` and the scan exits ``EXIT_TIMEOUT``
 
 The residual silent-false-negative path is **memory**.  On a pathological repo
 the L2 value-flow construction can grow until the OS ``SIGKILL``s the process
-(research PERF-01: a 231 MB value-flow graph on one real-world repo).  A ``SIGKILL`` is
+(a 231 MB value-flow graph on one real-world repo).  A ``SIGKILL`` is
 uncatchable: it leaves *no result document at all*, which a batch harness can
 misread as a clean "0 findings" — exactly the fail-open this engine forbids.
 

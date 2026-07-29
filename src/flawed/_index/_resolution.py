@@ -312,9 +312,9 @@ def _namespace_package_roots(
 
     The classification is computed once per index build and threaded into
     :func:`_module_fqn_for_path` so that every sibling module under ``D``
-    roots consistently (both ``src/app.py`` and ``src/utils/token_auth.py``
+    roots consistently (both ``src/app.py`` and ``src/utils/api_keys.py``
     keep the ``src`` prefix), which in turn lets project-local imports such as
-    ``from src.utils.token_auth import ...`` resolve against the index.
+    ``from src.utils.api_keys import ...`` resolve against the index.
     """
     candidate_dirs = _namespace_candidate_dirs(repo_root, python_files)
     if not candidate_dirs:

@@ -3,7 +3,7 @@
 FLAW-202 surfaced claim reads only when the claims container was bound and read
 in the same function. The real federated-identity idiom is interprocedural: the
 callback exchanges the token and delegates to a helper
-(``create_or_update_sso_user(userinfo)``) that reads claims off its parameter.
+(``upsert_sso_account(userinfo)``) that reads claims off its parameter.
 This locks in that the claim source propagates across the call boundary:
 
 - The helper's ``userinfo.get("email")`` / ``.get("sub")`` surface as keyed

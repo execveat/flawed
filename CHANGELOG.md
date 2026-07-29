@@ -47,7 +47,7 @@ PyPI publishing via GitHub Actions trusted publishing.
 - Always-on local scan record (`runs.jsonl` plus a per-repo `scan_metrics.jsonl`),
   written locally with no network or telemetry; opt out with
   `observability_enabled: false`.
-- Additional framework providers, and contributor/agent-assistant guidance.
+- Additional framework providers.
 
 ### Changed
 
