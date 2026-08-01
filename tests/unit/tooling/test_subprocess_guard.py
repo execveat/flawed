@@ -53,9 +53,9 @@ def test_allowlisted_path_is_exempt(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         subprocess_guard,
         "_ALLOWLIST_PATH_SUBSTRINGS",
-        ("tests/specs/example/test_inline_build.py",),
+        ("tests/integration/example/test_inline_build.py",),
     )
-    item = _FakeItem("/repo/tests/specs/example/test_inline_build.py")
+    item = _FakeItem("/repo/tests/integration/example/test_inline_build.py")
     assert subprocess_guard._is_exempt(cast("pytest.Item", item)) is True
 
 

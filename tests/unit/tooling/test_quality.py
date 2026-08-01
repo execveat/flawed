@@ -36,6 +36,7 @@ def test_l2_provider_runs_the_full_layered_gate(tmp_path: Path) -> None:
         "framework-names",
         "runtime-deps",
         "managed-subprocess",
+        "home-path-leak",
         "tests",
         "pipeline-version",
     ]
@@ -59,6 +60,7 @@ def test_core_source_file_skips_framework_name_check(tmp_path: Path) -> None:
         "layers",
         "runtime-deps",
         "managed-subprocess",
+        "home-path-leak",
         "tests",
         "pipeline-version",
     ]
@@ -68,7 +70,13 @@ def test_tools_file_runs_lint_format_typecheck_and_affected_tests(tmp_path: Path
     _touch(tmp_path / "tools/quality.py")
 
     # tools/ is now ruff-gated (previously a gap); no layer/framework/dep checks.
-    assert _plan(["tools/quality.py"], tmp_path) == ["lint", "format", "typecheck", "tests"]
+    assert _plan(["tools/quality.py"], tmp_path) == [
+        "lint",
+        "format",
+        "typecheck",
+        "home-path-leak",
+        "tests",
+    ]
 
 
 def test_pytest_node_runs_lint_format_typecheck_and_tests(tmp_path: Path) -> None:
@@ -78,6 +86,7 @@ def test_pytest_node_runs_lint_format_typecheck_and_tests(tmp_path: Path) -> Non
         "lint",
         "format",
         "typecheck",
+        "home-path-leak",
         "tests",
     ]
 
@@ -90,7 +99,13 @@ def test_fixture_py_is_linted_and_drives_affected_tests_but_is_not_a_test_target
     scope = build_scope(["tests/fixtures/apps/semantic/flask_basic/app.py"], root=tmp_path)
     # It is a .py file, so it is linted/typechecked and (via testmon) drives
     # affected tests — but it is NOT itself collected as a pytest target.
-    assert planned_check_names(scope) == ["lint", "format", "typecheck", "tests"]
+    assert planned_check_names(scope) == [
+        "lint",
+        "format",
+        "typecheck",
+        "home-path-leak",
+        "tests",
+    ]
     from tools.quality import _test_targets
 
     assert _test_targets(scope) == ()
@@ -105,6 +120,7 @@ def test_pyproject_runs_lockfile_typecheck_basedpyright_layers_and_tests(tmp_pat
         "typecheck",
         "basedpyright",
         "layers",
+        "home-path-leak",
         "tests",
     ]
 
@@ -114,13 +130,13 @@ def test_lockfile_change_runs_lockfile_and_tests(tmp_path: Path) -> None:
     # to run the affected tests (design §8).
     _touch(tmp_path / "uv.lock")
 
-    assert _plan(["uv.lock"], tmp_path) == ["lockfile", "tests"]
+    assert _plan(["uv.lock"], tmp_path) == ["lockfile", "home-path-leak", "tests"]
 
 
-def test_docs_only_target_plans_no_checks(tmp_path: Path) -> None:
+def test_docs_only_target_plans_only_home_path_leak(tmp_path: Path) -> None:
     _touch(tmp_path / "docs/guide.md")
 
-    assert _plan(["docs/guide.md"], tmp_path) == []
+    assert _plan(["docs/guide.md"], tmp_path) == ["home-path-leak"]
 
 
 def test_no_targets_means_full_gate(tmp_path: Path) -> None:
@@ -149,6 +165,7 @@ _ALL_NAMES = [
     "framework-names",
     "runtime-deps",
     "managed-subprocess",
+    "home-path-leak",
     "l1-schema",
     "tests",
     "pipeline-version",

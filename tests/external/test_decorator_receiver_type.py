@@ -17,7 +17,7 @@ Scope note: this closes the *resolution* half.  Forming the actual route from a
 ``@ns.route``-decorated *Resource class* (mapping its ``get``/``delete`` methods
 to route handlers) is class-based route-handler modelling — a separate
 L2/provider remainder (see the ``xfail`` route assertions in
-``tests/specs/semantic/test_flask_restx_routes.py`` and the FLAW-272 closure
+``tests/integration/semantic/test_flask_restx_routes.py`` and the FLAW-272 closure
 plan).  Validated end-to-end by an installed-env real-app re-scan on the sandbox.
 """
 

@@ -2,7 +2,7 @@
 
 Validates ``flawed.open_repo(path, artifact_root=...)`` by replicating a
 flow-dependent spec assertion — the same one as
-``tests/specs/basics/test_value_flow.py::TestValueFlowFlask::
+``tests/integration/basics/test_value_flow.py::TestValueFlowFlask::
 test_input_read_derived_from_source`` — against a ``RepoView`` reconstructed
 from committed L1 artifacts. No basedpyright subprocess runs.
 

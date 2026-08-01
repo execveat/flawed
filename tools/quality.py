@@ -42,6 +42,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -232,6 +233,24 @@ def _test_targets(scope: Scope) -> tuple[str, ...]:
         for raw, path, rel in zip(scope.raw_targets, scope.paths, scope.rel_paths, strict=True)
         if _is_test_path(raw, path, rel)
     )
+
+
+_HOME_PATH_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9][A-Za-z0-9._-]*/[^/\s\"']+")
+
+
+def _tracked_text_files(scope: Scope) -> tuple[Path, ...]:
+    argv = ["git", "ls-files"]
+    if not scope.full:
+        argv += ["--", *scope.rel_paths]
+    cp = _run(argv)
+    if cp.returncode != 0:
+        msg = (cp.stderr or cp.stdout).strip() or "git ls-files failed"
+        raise RuntimeError(msg)
+    return tuple((ROOT / Path(line)).resolve() for line in cp.stdout.splitlines() if line.strip())
+
+
+def _applies_home_path_leak(scope: Scope) -> bool:
+    return scope.full or bool(scope.rel_paths)
 
 
 def _applies_ruff(scope: Scope) -> bool:
@@ -437,6 +456,40 @@ def _run_managed_subprocess(scope: Scope) -> CheckResult:
     )
 
 
+def _run_home_path_leak(scope: Scope) -> CheckResult:
+    t = time.perf_counter()
+    try:
+        paths = _tracked_text_files(scope)
+    except RuntimeError as exc:
+        return CheckResult(
+            "home-path-leak", False, time.perf_counter() - t, f"home-path-leak: {exc}"
+        )
+
+    hits: list[str] = []
+    for path in paths:
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            return CheckResult(
+                "home-path-leak",
+                False,
+                time.perf_counter() - t,
+                f"home-path-leak: failed to read {path}: {exc}",
+            )
+        if b"\x00" in raw:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if _HOME_PATH_RE.search(line):
+                rel = os.path.relpath(path, ROOT)
+                hits.append(f"{rel}:{lineno}: {line.rstrip()}")
+
+    return CheckResult("home-path-leak", not hits, time.perf_counter() - t, "\n".join(hits))
+
+
 def _run_l1_schema(scope: Scope) -> CheckResult:  # noqa: ARG001 (uniform CheckSpec.run signature)
     """FLAW-344: fail when ``_index`` source changed without re-locking the L1 schema."""
     t = time.perf_counter()
@@ -570,6 +623,7 @@ CHECKS: tuple[CheckSpec, ...] = (
     CheckSpec("framework-names", _under_semantic, _run_framework_names),
     CheckSpec("runtime-deps", _under_flawed, _run_runtime_deps),
     CheckSpec("managed-subprocess", _under_flawed, _run_managed_subprocess),
+    CheckSpec("home-path-leak", _applies_home_path_leak, _run_home_path_leak),
     CheckSpec("l1-schema", _applies_l1_schema, _run_l1_schema),
     CheckSpec("tests", _applies_tests, _run_tests),
     CheckSpec("pipeline-version", _under_flawed, _run_pipeline_version),

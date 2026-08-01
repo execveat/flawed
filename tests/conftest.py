@@ -645,7 +645,7 @@ def detection_credential_derivation_divergence() -> RepoView:
     Multi-construct interprocedural fixture (a credential read split from its
     presence predicate across a call boundary, plus lifecycle hooks). Consumed
     by branch-reconstruction coverage in
-    ``tests/specs/semantic/test_branch_reconstruction.py``.
+    ``tests/integration/semantic/test_branch_reconstruction.py``.
     """
     return load_fixture("detection/credential_derivation_divergence.py")
 
