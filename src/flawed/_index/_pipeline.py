@@ -388,11 +388,16 @@ def type_enrichment_signature(
     basedpyright_max_probe_files: int = 500,
     basedpyright_max_source_files: int = 5000,
     basedpyright_max_workspace_bytes: int = 250_000_000,
+    basedpyright_timeout_seconds: int = 120,
+    mypy_batch_timeout_seconds: int = 120,
+    mypy_batch_max_files: int = 5000,
 ) -> str:
     """Compute a cache-identity string for type-enrichment configuration.
 
     Changes to oracle versions or gating caps produce a different signature,
-    invalidating cached type-enrichment facts.
+    invalidating cached type-enrichment facts. Over-keying costs one rebuild;
+    under-keying serves silently stale analysis, which the project charter forbids
+    (FLAW-400).
     """
     from flawed._index._type_enrichment import BASEDPYRIGHT_ORACLE_VERSION
 
@@ -403,11 +408,14 @@ def type_enrichment_signature(
         "basedpyright_max_probe_files": basedpyright_max_probe_files,
         "basedpyright_max_source_files": basedpyright_max_source_files,
         "basedpyright_max_workspace_bytes": basedpyright_max_workspace_bytes,
+        "basedpyright_timeout_seconds": basedpyright_timeout_seconds,
     }
     if enable_mypy_batch:
         from flawed._index._mypy_batch_oracle import MYPY_BATCH_ORACLE_VERSION
 
         parts["mypy_batch_oracle_version"] = MYPY_BATCH_ORACLE_VERSION
+        parts["mypy_batch_timeout_seconds"] = mypy_batch_timeout_seconds
+        parts["mypy_batch_max_files"] = mypy_batch_max_files
 
     canonical = json.dumps(parts, sort_keys=True)
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]

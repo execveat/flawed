@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 #: ``_index`` source glob whose byte-hash is the (provenance-only) extraction
-#: signature.  Must match ``_L1_EXTRACTION_SIGNATURE_PATTERNS`` in
-#: :mod:`flawed._cli.pipeline`.
+#: signature.  Must match ``L1_EXTRACTION_SIGNATURE_PATTERNS`` in
+#: :mod:`flawed._cli._code_signature`.
 _EXTRACTION_PATTERNS: tuple[str, ...] = ("_index/**/*.py",)
 
 _LOCK_PATH = (

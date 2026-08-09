@@ -57,7 +57,7 @@ import pickle
 import re
 import shutil
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from flawed._cli._code_signature import code_signature
 from flawed._config.paths import repo_cache_name, repo_content_hash
@@ -76,8 +76,17 @@ _log = logging.getLogger("flawed.result_cache")
 # Bump whenever the on-disk payload layout or the set of key inputs changes, so
 # payloads written by an older engine are rejected (treated as a miss) rather
 # than silently mis-deserialized. "2" added the analysis-code signature input
-# (FLAW-198).
-_CACHE_FORMAT_VERSION = "2"
+# (FLAW-198). "3" added the ``kind`` discriminator + timeout-marker payloads
+# (FLAW-379), so a rule that timed out is recorded and skipped warm instead of
+# re-running to the cap on every scan.
+_CACHE_FORMAT_VERSION = "3"
+
+#: Payload discriminator. ``findings`` is the normal per-detector result set;
+#: ``timeout`` records that the detector hit its wall-clock budget (see
+#: :meth:`ResultCache.put_timeout`). One file per detector holds exactly one kind
+#: — a detector either produced findings or timed out for a given cache key.
+_KIND_FINDINGS = "findings"
+_KIND_TIMEOUT = "timeout"
 
 _SAFE_RULE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -233,14 +242,15 @@ class ResultCache:
         safe_id = _SAFE_RULE_RE.sub("_", detector.rule_id).strip("._-") or "rule"
         return self.root / f"{safe_id}-{self._detector_key(detector)[:16]}.pkl"
 
-    def get(self, detector: RuleDetector) -> tuple[RuleFinding, ...] | None:
-        """Return cached findings for *detector*, or ``None`` on any miss.
+    def _read_valid_payload(self, detector: RuleDetector) -> dict[str, object] | None:
+        """Read + header-validate the on-disk payload for *detector*; ``None`` on miss.
 
-        An empty tuple is a genuine hit (the detector ran and found nothing);
-        ``None`` means recompute.
+        Fail-closed and shared by :meth:`get` / :meth:`get_timeout`: a missing
+        file, a corrupt/incompatible pickle, or a stale header (version, engine,
+        pipeline, rule id, or key mismatch) all read as ``None``. Does not check
+        ``read_enabled`` — callers gate that, since it means different things per
+        payload kind. The returned value is always a validated ``dict``.
         """
-        if not self.read_enabled:
-            return None
         path = self._payload_path(detector)
         try:
             raw = path.read_bytes()
@@ -255,10 +265,46 @@ class ResultCache:
         if not self._payload_valid(payload, detector):
             _log.debug("results-cache: stale payload header for %s", detector.rule_id)
             return None
+        return cast("dict[str, object]", payload)
+
+    def get(self, detector: RuleDetector) -> tuple[RuleFinding, ...] | None:
+        """Return cached findings for *detector*, or ``None`` on any miss.
+
+        An empty tuple is a genuine hit (the detector ran and found nothing);
+        ``None`` means recompute.
+        """
+        if not self.read_enabled:
+            return None
+        payload = self._read_valid_payload(detector)
+        if payload is None:
+            return None
+        # A timeout marker is a valid payload but not a findings hit; the pipeline
+        # reads it via get_timeout(). Older ("2") payloads carried no ``kind`` and
+        # were always findings, but they fail _payload_valid on the version bump.
+        if payload.get("kind", _KIND_FINDINGS) != _KIND_FINDINGS:
+            return None
         findings = payload.get("findings")
         if not isinstance(findings, tuple):
             return None
         return findings
+
+    def get_timeout(self, detector: RuleDetector) -> float | None:
+        """Return the budget (seconds) *detector* previously timed out at, or ``None``.
+
+        ``None`` means "no timeout marker" — either the detector never timed out,
+        or reads are disabled (``--refresh``), in which case the pipeline recomputes
+        so a raised budget or a code change gets a fresh attempt. Fail-closed like
+        :meth:`get`: any corrupt/stale/mismatched payload reads as ``None``.
+        """
+        if not self.read_enabled:
+            return None
+        payload = self._read_valid_payload(detector)
+        if payload is None or payload.get("kind") != _KIND_TIMEOUT:
+            return None
+        budget = payload.get("timed_out_at")
+        if not isinstance(budget, (int, float)):
+            return None
+        return float(budget)
 
     def _payload_valid(self, payload: object, detector: RuleDetector) -> bool:
         return (
@@ -270,18 +316,24 @@ class ResultCache:
             and payload.get("key") == self._detector_key(detector)
         )
 
-    def put(self, detector: RuleDetector, findings: tuple[RuleFinding, ...]) -> None:
-        """Persist *findings* for *detector* atomically (no-op if writes off)."""
-        if not self.write_enabled:
-            return
-        payload = {
+    def _header(self, detector: RuleDetector) -> dict[str, object]:
+        return {
             "v": _CACHE_FORMAT_VERSION,
             "engine": _engine_version(),
             "pipeline": _PIPELINE_VERSION,
             "rule_id": detector.rule_id,
             "key": self._detector_key(detector),
-            "findings": tuple(_slim_finding(f) for f in findings),
         }
+
+    def _write_payload(self, detector: RuleDetector, payload: dict[str, object]) -> None:
+        """Persist *payload* for *detector* atomically (no-op if writes off).
+
+        A cache write must never break a scan, so any OSError is swallowed. One
+        file per detector, so a later ``findings`` payload cleanly overwrites an
+        earlier ``timeout`` marker (and vice versa) once the outcome changes.
+        """
+        if not self.write_enabled:
+            return
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             path = self._payload_path(detector)
@@ -290,6 +342,34 @@ class ResultCache:
             tmp.replace(path)
         except OSError as exc:  # a cache write must never break a scan
             _log.debug("results-cache: failed to persist %s (%s)", detector.rule_id, exc)
+
+    def put(self, detector: RuleDetector, findings: tuple[RuleFinding, ...]) -> None:
+        """Persist *findings* for *detector* atomically (no-op if writes off)."""
+        self._write_payload(
+            detector,
+            {
+                **self._header(detector),
+                "kind": _KIND_FINDINGS,
+                "findings": tuple(_slim_finding(f) for f in findings),
+            },
+        )
+
+    def put_timeout(self, detector: RuleDetector, budget_seconds: float) -> None:
+        """Record that *detector* hit its wall-clock budget (FLAW-379).
+
+        Warm scans read this via :meth:`get_timeout` and skip the detector when
+        the current budget is no larger — instead of re-running it to the cap on
+        every scan (the 60s-per-warm-run collapse on a large app). Cheap and idempotent; a
+        later successful :meth:`put` overwrites the marker.
+        """
+        self._write_payload(
+            detector,
+            {
+                **self._header(detector),
+                "kind": _KIND_TIMEOUT,
+                "timed_out_at": float(budget_seconds),
+            },
+        )
 
 
 @dataclass(frozen=True)

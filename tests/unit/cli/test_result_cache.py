@@ -113,6 +113,93 @@ def test_target_content_change_invalidates(tmp_path: Path, target_dir: Path) -> 
     assert cache2.get(det) is None
 
 
+# ── Timeout markers (FLAW-379) ──────────────────────────────────────
+
+
+def test_put_timeout_then_get_timeout_round_trips(tmp_path: Path, target_dir: Path) -> None:
+    rule = _write_rule(tmp_path, "g010_slow.py")
+    det = _detector("slow-10", rule)
+    cache = _cache(tmp_path, target_dir)
+
+    assert cache.get_timeout(det) is None  # cold: no marker
+    cache.put_timeout(det, 60.0)
+    assert cache.get_timeout(det) == 60.0
+
+
+def test_timeout_marker_is_not_a_findings_hit(tmp_path: Path, target_dir: Path) -> None:
+    # A detector either produced findings or timed out; the two payload kinds must
+    # not be confused. A marker must read as a findings MISS so the pipeline does
+    # not replay it as an empty result set.
+    rule = _write_rule(tmp_path, "g011_slow.py")
+    det = _detector("slow-11", rule)
+    cache = _cache(tmp_path, target_dir)
+
+    cache.put_timeout(det, 30.0)
+    assert cache.get(det) is None  # not findings
+    assert cache.get_timeout(det) == 30.0
+
+
+def test_findings_put_is_not_a_timeout_marker(tmp_path: Path, target_dir: Path) -> None:
+    rule = _write_rule(tmp_path, "g012_ok.py")
+    det = _detector("ok-12", rule)
+    cache = _cache(tmp_path, target_dir)
+
+    cache.put(det, (_finding("ok-12", rule, "x"),))
+    assert cache.get_timeout(det) is None  # a findings payload is not a timeout
+    assert cache.get(det) is not None
+
+
+def test_successful_put_overwrites_earlier_timeout_marker(
+    tmp_path: Path, target_dir: Path
+) -> None:
+    # Raising the budget lets a previously-timed-out rule complete; its findings
+    # must then supersede the marker (one file per detector).
+    rule = _write_rule(tmp_path, "g013_slow.py")
+    det = _detector("slow-13", rule)
+    cache = _cache(tmp_path, target_dir)
+
+    cache.put_timeout(det, 60.0)
+    cache.put(det, (_finding("slow-13", rule, "done"),))
+    assert cache.get_timeout(det) is None
+    restored = cache.get(det)
+    assert restored is not None
+    assert [f.finding.summary for f in restored] == ["done"]
+
+
+def test_get_timeout_respects_read_disabled(tmp_path: Path, target_dir: Path) -> None:
+    # --refresh (read_enabled False) must ignore a marker so a fresh attempt runs.
+    rule = _write_rule(tmp_path, "g014_slow.py")
+    det = _detector("slow-14", rule)
+    _cache(tmp_path, target_dir).put_timeout(det, 60.0)
+
+    refreshing = _cache(tmp_path, target_dir, read_enabled=False)
+    assert refreshing.get_timeout(det) is None
+
+
+def test_put_timeout_respects_write_disabled(tmp_path: Path, target_dir: Path) -> None:
+    rule = _write_rule(tmp_path, "g015_slow.py")
+    det = _detector("slow-15", rule)
+    cache = _cache(tmp_path, target_dir, write_enabled=False)
+
+    cache.put_timeout(det, 60.0)
+    assert _cache(tmp_path, target_dir).get_timeout(det) is None  # nothing written
+
+
+def test_format_version_bump_rejects_old_timeout_marker(
+    tmp_path: Path, target_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from flawed._cli import result_cache as rc
+
+    rule = _write_rule(tmp_path, "g016_slow.py")
+    det = _detector("slow-16", rule)
+    _cache(tmp_path, target_dir).put_timeout(det, 60.0)
+
+    monkeypatch.setattr(rc, "_CACHE_FORMAT_VERSION", "999")
+    # A newer engine must treat an older marker as absent (fail closed), not act
+    # on a payload it can no longer trust.
+    assert _cache(tmp_path, target_dir).get_timeout(det) is None
+
+
 def test_read_disabled_never_hits(tmp_path: Path, target_dir: Path) -> None:
     rule = _write_rule(tmp_path, "g005_demo.py")
     det = _detector("demo-05", rule)

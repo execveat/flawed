@@ -117,12 +117,18 @@ class RuleTiming:
     rule_id: str
     wall_ms: float
     finding_count: int = 0
+    #: True when this rule hit its wall-clock budget instead of completing
+    #: (FLAW-379). The durable run-log then shows *which* rule burned the budget,
+    #: which the aggregate ``timed_out_rules`` list alone doesn't localize in the
+    #: per-rule timings.
+    timed_out: bool = False
 
     def to_jsonable(self) -> dict[str, object]:
         return {
             "rule_id": self.rule_id,
             "wall_ms": self.wall_ms,
             "finding_count": self.finding_count,
+            "timed_out": self.timed_out,
         }
 
 

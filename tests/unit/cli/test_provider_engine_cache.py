@@ -8,12 +8,18 @@ fails closed (recompute, never a partial or stale result).
 
 from __future__ import annotations
 
+import pickle
 from typing import TYPE_CHECKING
 
 from flawed._cli import provider_engine_cache as pec
 from flawed._cli.pipeline import run_provider_engine
 from flawed._cli.provider_engine_cache import ProviderEngineCache
-from flawed._config.schema import ProviderConfig, ProviderEntry, ResolvedConfig
+from flawed._config.schema import (
+    ProviderConfig,
+    ProviderEntry,
+    ResolvedConfig,
+    TypeEnrichmentConfig,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -90,11 +96,57 @@ def test_miss_when_provider_config_differs(
     assert _make_cache(tmp_path, config=disabled).load() is None
 
 
+def test_miss_when_type_enrichment_differs(
+    flask_basic_provider_result: ProviderEngineResult, tmp_path: Path
+) -> None:
+    """Changing type-enrichment config invalidates, with source/content/providers fixed.
+
+    Type-enrichment settings (basedpyright/mypy oracle versions + gating caps)
+    change which type facts L1 attaches, and those facts flow into the matched
+    provider-engine result — yet they are config + oracle state, not repo source,
+    so ``content_hash`` and ``_code_signature`` do not move when they change. The
+    L1 cache keys on ``type_enrichment_signature`` separately; the L2 key must too
+    or it serves a result computed under stale type facts. Today the per-repo
+    dir-clear on L1 re-extraction masks this — the key must be self-validating
+    regardless (FLAW-389).
+    """
+    writer = _make_cache(tmp_path, config=ResolvedConfig())
+    writer.store(flask_basic_provider_result)
+    assert writer.load() is not None  # same type-enrichment config still hits
+
+    reconfigured = ResolvedConfig(
+        type_enrichment=TypeEnrichmentConfig(basedpyright_max_queries=3000)
+    )
+    assert _make_cache(tmp_path, config=reconfigured).load() is None
+
+
 def test_corrupt_entry_recomputes(tmp_path: Path) -> None:
     """A corrupt cache file returns None (recompute), never raises."""
     cache = _make_cache(tmp_path)
     cache.cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache.cache_path.write_bytes(b"not a pickle \x00\x01\x02")
+    assert cache.load() is None
+
+
+def test_legacy_shaped_key_recomputes(
+    flask_basic_provider_result: ProviderEngineResult, tmp_path: Path
+) -> None:
+    """An entry predating a key-field addition misses cleanly, never raises.
+
+    Folding the type-enrichment signature into ``_CacheKey`` (FLAW-389) means a
+    pre-existing on-disk pickle deserializes into a ``_CacheKey`` missing that
+    attribute. The key comparison must fail closed (recompute), not crash — so
+    ``load`` guards the whole validation, not just ``pickle.loads``.
+    """
+    cache = _make_cache(tmp_path)
+    legacy_key = object.__new__(pec._CacheKey)
+    object.__setattr__(legacy_key, "format_version", 1)
+    object.__setattr__(legacy_key, "content_hash", "content-aaa")
+    object.__setattr__(legacy_key, "code_signature", "sig")
+    object.__setattr__(legacy_key, "provider_config_signature", "pcfg")
+    envelope = pec._CacheEnvelope(key=legacy_key, result=flask_basic_provider_result)
+    cache.cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache.cache_path.write_bytes(pickle.dumps(envelope))
     assert cache.load() is None
 
 

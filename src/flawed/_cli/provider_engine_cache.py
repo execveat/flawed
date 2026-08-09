@@ -27,6 +27,13 @@ Correctness invariants
   - the Layer 1 ``content_hash`` (repo source state — the same value the L1
     cache keys on; required because the incremental L1 path rebuilds in place
     without clearing the per-repo dir, so it cannot be relied on to evict us);
+  - the **type-enrichment signature** (basedpyright/mypy oracle versions and the
+    gating caps that decide which type facts L1 attaches). Those facts flow into
+    the matched result, yet they are *config + oracle state*, not repo source, so
+    ``content_hash`` does **not** move when they change. The L1 cache keys on this
+    separately (FLAW-344); the L2 key must too, or it serves a result computed
+    under stale type facts (FLAW-389) — see
+    :func:`flawed._cli._code_signature.config_type_enrichment_signature`;
   - a content hash of all analysis source whose types appear in the pickled
     graph (``_index`` + ``_semantic`` + ``core``) — see :func:`_code_signature`;
   - the resolved provider configuration (enable/disable selection changes which
@@ -57,15 +64,16 @@ import logging
 import os
 import pickle
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
-from flawed._cli._code_signature import code_signature
+from flawed._cli._code_signature import code_signature, config_type_enrichment_signature
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from flawed._config.schema import ResolvedConfig
-    from flawed._semantic._provider_engine import ProviderEngineResult
+    from flawed._index import CodeIndex
+    from flawed._semantic._provider_engine import ProviderEngine, ProviderEngineResult
 
 _log = logging.getLogger("flawed.pipeline")
 
@@ -75,7 +83,8 @@ _log = logging.getLogger("flawed.pipeline")
 _CACHE_FILENAME = "l2_provider_engine.pickle"
 
 #: Bump when the on-disk envelope shape or the set of key inputs changes.
-_L2_CACHE_FORMAT_VERSION = 1
+#: v2 (FLAW-389): added ``type_enrichment_signature`` to the key.
+_L2_CACHE_FORMAT_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -85,6 +94,7 @@ class _CacheKey:
     format_version: int
     content_hash: str
     code_signature: str
+    type_enrichment_signature: str
     provider_config_signature: str
 
 
@@ -164,6 +174,7 @@ class ProviderEngineCache:
             format_version=_L2_CACHE_FORMAT_VERSION,
             content_hash=content_hash,
             code_signature=_code_signature(),
+            type_enrichment_signature=config_type_enrichment_signature(config),
             provider_config_signature=_provider_config_signature(config),
         )
         return cls(
@@ -185,21 +196,28 @@ class ProviderEngineCache:
             raw = self.cache_path.read_bytes()
         except OSError:
             return None
-        try:
-            # Local, code-signature-gated cache; a cross-version or corrupt
-            # payload can raise many error types — any failure recomputes.
-            envelope = pickle.loads(raw)
-        except Exception as exc:
-            _log.warning("Ignoring corrupt L2 cache (%s): %s", self.cache_path, exc)
-            return None
-        if not isinstance(envelope, _CacheEnvelope) or envelope.key != self.key:
-            return None
 
         from flawed._semantic._provider_engine import ProviderEngineResult
 
-        if not isinstance(envelope.result, ProviderEngineResult):
+        try:
+            # Local, code-signature-gated cache. A cross-version or corrupt
+            # payload can raise many error types, and an envelope written before
+            # a key-field was added deserializes into a _CacheKey missing that
+            # attribute — so the key comparison itself can raise (AttributeError).
+            # Guard the whole validation, not just pickle.loads: any failure
+            # means "not a usable hit" and recomputes (fail-closed).
+            envelope = pickle.loads(raw)
+            matched = isinstance(envelope, _CacheEnvelope) and envelope.key == self.key
+        except Exception as exc:
+            _log.warning("Ignoring unusable L2 cache (%s): %s", self.cache_path, exc)
             return None
-        return envelope.result
+
+        if not matched:
+            return None
+        result = envelope.result
+        if not isinstance(result, ProviderEngineResult):
+            return None
+        return result
 
     def store(self, result: ProviderEngineResult) -> None:
         """Persist *result* under the current key. Never raises; logs on failure.
@@ -219,3 +237,65 @@ class ProviderEngineCache:
             _log.warning("Could not write L2 cache (%s): %s", self.cache_path, exc)
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
+
+
+#: How the provider-engine result was obtained: a keyed cache hit, a genuine
+#: keyed miss (computed and stored), or caching disabled entirely (no handle).
+L2CacheStatus = Literal["hit", "miss", "disabled"]
+
+
+def load_or_run_provider_engine(
+    engine: ProviderEngine,
+    index: CodeIndex,
+    *,
+    config: ResolvedConfig,
+    cache: ProviderEngineCache | None,
+) -> tuple[ProviderEngineResult, L2CacheStatus]:
+    """Return the provider-engine result, serving a keyed cache hit when possible.
+
+    This is the single owner of the load -> compute -> store sequence AND of the
+    config-driven provider re-selection: every consumer (CLI scan pipeline,
+    Python-API warm session) MUST obtain engine results through here so that a
+    cache entry written by one surface is byte-equivalent to what any other
+    surface would compute under the same key (FLAW-378). A second computation
+    path with different selection semantics would poison the shared cache.
+
+    A cache miss or corruption never fails the caller — it recomputes
+    (see the module docstring's fail-closed invariants).
+    """
+    if cache is not None:
+        cached = cache.load()
+        if cached is not None:
+            return cached, "hit"
+    result = _run_with_provider_selection(engine, index, config=config)
+    if cache is not None:
+        cache.store(result)
+        return result, "miss"
+    return result, "disabled"
+
+
+def _run_with_provider_selection(
+    engine: ProviderEngine,
+    index: CodeIndex,
+    *,
+    config: ResolvedConfig,
+) -> ProviderEngineResult:
+    """Run the engine, honouring config-driven provider disable/force-enable.
+
+    Mirrors the key input :func:`_provider_config_signature` hashes: the same
+    config that shapes the cache key shapes the result, keeping key and content
+    in lockstep.
+    """
+    result = engine.run(index)
+
+    entries = config.providers.entries
+    if not entries:
+        return result
+
+    disabled = {provider_id for provider_id, entry in entries.items() if entry.enable is False}
+    forced = {provider_id for provider_id, entry in entries.items() if entry.enable is not False}
+    active = set(result.active_provider_ids)
+    selected = (active - disabled) | forced
+    if selected == active:
+        return result
+    return engine.run(index, provider_ids=tuple(sorted(selected)))

@@ -1,12 +1,19 @@
-"""Per-repository file locking.
+"""Per-repository file locking (shared-read / exclusive-write).
 
-The CLI acquires an exclusive lock before any analysis runs.  This
-prevents two ``flawed`` processes from writing to the same repo's
-data directory simultaneously.
+The CLI takes a per-repo lock before analysis runs. It is a readers-writer
+lock: a *build/write* pass takes the lock **exclusively** (only one holder,
+excludes everyone), while a *read-only* pass — a cache-hit replay that never
+mutates the on-disk index — takes it **shared**, so any number of read-only
+passes on the same repo proceed concurrently. A shared reader and an exclusive
+writer are always mutually exclusive, so a reader never observes a half-written
+index: the writer must release (having finished writing) before any reader can
+acquire.
 
 Properties:
 - One lock per repo (keyed by identity hash).
-- Non-blocking: if the lock is held, fail immediately.
+- Non-blocking: if the lock cannot be taken in the requested mode, fail
+  immediately (an exclusive acquire loses to any holder; a shared acquire
+  loses only to a writer).
 - Automatic release on process exit (including crashes).
 - CLI-level only — the Python API assumes single-writer.
 """
@@ -36,26 +43,41 @@ class LockHeldError(Exception):
 
 
 class RepoLock:
-    """Exclusive per-repo file lock using ``fcntl``.
+    """Per-repo file lock using ``fcntl`` — shared (read) or exclusive (write).
+
+    Pass ``exclusive=False`` for a read-only pass (a cache-hit replay that does
+    not mutate the index); many such holders run concurrently. The default,
+    ``exclusive=True``, is a build/write lock that excludes every other holder.
 
     Usage::
 
-        lock = RepoLock(state_dir, identity)
-        with lock:
-            run_analysis()
+        with RepoLock(state_dir, identity):  # build/write
+            build_index()
+        with RepoLock(state_dir, identity, exclusive=False):  # read-only replay
+            run_rules_from_cache()
     """
 
-    def __init__(self, state_dir: Path, identity: RepoIdentity) -> None:
+    def __init__(self, state_dir: Path, identity: RepoIdentity, *, exclusive: bool = True) -> None:
         self._lock_path = repo_lock_path(state_dir, identity)
         self._identity = identity
+        self._exclusive = exclusive
         self._fd: int | None = None
 
     def acquire(self) -> None:
-        """Acquire the lock.  Raises ``LockHeldError`` if already taken."""
+        """Acquire the lock in the configured mode.
+
+        Raises ``LockHeldError`` if it cannot be taken immediately: an
+        exclusive acquire loses to *any* current holder; a shared acquire loses
+        only to an exclusive writer (other shared holders are compatible).
+        """
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self._lock_path), os.O_WRONLY | os.O_CREAT, 0o644)
+        # O_RDWR (not O_WRONLY): a shared lock is conceptually a reader, and an
+        # fd open for both read and write keeps ``flock`` mode-agnostic on any
+        # platform that ties lock mode to the file's open mode.
+        fd = os.open(str(self._lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+        mode = fcntl.LOCK_EX if self._exclusive else fcntl.LOCK_SH
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(fd)
             raise LockHeldError(self._identity) from None
