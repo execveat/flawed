@@ -81,7 +81,7 @@ if TYPE_CHECKING:
 
 _L2_INPUT_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="provider_inputs",
+    origin_phase="provider_inputs",
     confidence=0.95,
     supporting_facts=("provider input descriptor matched L1 structural fact",),
 )

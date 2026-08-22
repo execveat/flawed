@@ -43,7 +43,7 @@ _FUNCTION_KIND_MAP: dict[str, FunctionKind] = {
 
 _L2_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="structural_passthrough",
+    origin_phase="structural_passthrough",
     confidence=1.0,
     supporting_facts=("converted from L1 CodeIndex",),
 )

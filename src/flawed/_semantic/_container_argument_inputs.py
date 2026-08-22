@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 _PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="container_argument_inputs",
+    origin_phase="container_argument_inputs",
     confidence=0.85,
     supporting_facts=(
         "request container passed to helper parameter",

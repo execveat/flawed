@@ -12,6 +12,8 @@ via tuple FQNs since they have identical semantics.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from flawed._semantic.providers._base import (
     CheckKind,
     EffectCallPattern,
@@ -82,6 +84,17 @@ class RequestsProvider(Provider):
         library="requests",
         library_fqn="requests",
     )
+
+    # Root re-export canonicalization (see FLAW-328). ``Session`` is re-exported
+    # from the package root (``from requests import Session`` / ``requests.Session()``),
+    # so constructor-bound receiver resolution recovers ``requests.Session`` --
+    # but the effects/sinks below are declared on ``requests.sessions.Session``.
+    # Without this alias ``s = requests.Session(); s.get(url)`` is not seen as an
+    # OUTBOUND_REQUEST effect (nor its SSRF sink). Module-level ``requests.get()``
+    # is already covered by the merged tuple FQNs above.
+    fqn_aliases: ClassVar[dict[str, str]] = {
+        "requests.Session": "requests.sessions.Session",
+    }
 
     effects = _effects()
 

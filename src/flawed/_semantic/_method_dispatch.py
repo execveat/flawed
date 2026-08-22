@@ -57,7 +57,7 @@ _GETATTR_DISPATCH_KIND = "getattr"
 
 _PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="method_dispatch",
+    origin_phase="method_dispatch",
     confidence=0.85,
     supporting_facts=(
         "call dispatches on a bare self/cls receiver",

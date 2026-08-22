@@ -379,7 +379,7 @@ def _find_exception_guards(
                     function=guarded_call.function,
                     provenance=Provenance(
                         source_layer="L2",
-                        interpreter="exception_guard_detection",
+                        origin_phase="exception_guard_detection",
                         confidence=0.8,
                         supporting_facts=(
                             f"try body call: {guarded_call.target_expression}",
@@ -495,7 +495,7 @@ def _find_swallowed_rejections(
                     function=guarded_call.function,
                     provenance=Provenance(
                         source_layer="L2",
-                        interpreter="swallowed_rejection_detection",
+                        origin_phase="swallowed_rejection_detection",
                         confidence=0.8,
                         supporting_facts=(
                             f"rejection raise at line {rejection.line}",

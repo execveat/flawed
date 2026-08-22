@@ -265,7 +265,7 @@ def _function(fqn: str, *, name: str) -> EnrichedFunction:
         parent_class=fqn.rsplit(".", 1)[0],
         parent_function=None,
         location=Location(file="middleware.py", line=12, column=4, end_line=14, end_column=0),
-        provenance=Provenance(source_layer="L2", interpreter="test", confidence=1.0),
+        provenance=Provenance(source_layer="L2", origin_phase="test", confidence=1.0),
     )
     object.__setattr__(fn, "_decorators", ConcreteDecoratorCollection(()))
     object.__setattr__(fn, "_gaps", ())

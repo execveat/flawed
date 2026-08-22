@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 _ROUTE_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="route_conversion",
+    origin_phase="route_conversion",
     confidence=1.0,
     supporting_facts=("converted from provider route match",),
 )
@@ -477,15 +477,27 @@ def convert_class_view_matches(
     idx: CodeIndex,
     fn_by_fqn: dict[str, FunctionRecord],
     router_group_info_by_var: Mapping[str, RouterGroupInfo] | None = None,
+    route_decorator_matches: tuple[ProviderMatch, ...] = (),
+    route_call_matches: tuple[ProviderMatch, ...] = (),
 ) -> tuple[tuple[EnrichedRoute, ...], tuple[AnalysisGap, ...]]:
     """Convert ClassViewPattern matches into routes via route-call correlation.
 
-    Each ClassViewPattern match represents a class-based view subclass.
-    We find ``RouteCallPattern`` registrations whose view-func argument
-    contains ``ClassName.<as_view_method>("endpoint")``, then create one
-    route per effective HTTP method with scopes constrained to the matching
-    class method body.  This keeps POST/PUT/DELETE analysis from inheriting
-    the GET handler body on frameworks that dispatch class views by verb.
+    Each ClassViewPattern match represents a class-based view subclass.  Three
+    registration sources are correlated to it:
+
+    * ``RouteCallPattern`` registrations whose view-func argument contains
+      ``ClassName.<as_view_method>("endpoint")`` (the ``.as_view()`` idiom);
+    * ``RouteDecorator`` matches whose *target* is the class itself
+      (``route_decorator_matches``) — the ``@ns.route("/path")`` on a
+      ``Resource`` idiom (flask-restx; FLAW-286 Form B); and
+    * ``RouteCallPattern`` matches whose resource argument is a bare class Name
+      (``route_call_matches``) — the ``ns.add_resource(Cls, "/path")`` idiom
+      (flask-restx; FLAW-286 Form A / FLAW-394).
+
+    Any source yields one route per effective HTTP method with scopes
+    constrained to the matching class method body.  This keeps POST/PUT/DELETE
+    analysis from inheriting the GET handler body on frameworks that dispatch
+    class views by verb.
     """
     routes: list[EnrichedRoute] = []
     gaps: list[AnalysisGap] = []
@@ -501,6 +513,26 @@ def convert_class_view_matches(
     registrations = _find_class_view_registrations(
         idx, frozenset(view_method_names), router_group_info_by_var
     )
+    # FLAW-286 Form B: a ``@ns.route(...)`` decorating a Resource class produces a
+    # ``RouteDecorator`` match whose target is the class (not a function).  The
+    # engine cannot resolve the ``ns`` instance receiver to ``flask_restx`` (that
+    # is FLAW-266/328), but it *does* still emit the match with the class target
+    # and the URL literal — enough to synthesize a class-view registration.
+    decorator_registrations = tuple(
+        reg
+        for match in route_decorator_matches
+        if (reg := _synthesize_decorator_registration(match, router_group_info_by_var)) is not None
+    )
+    # FLAW-394 Form A: ``ns.add_resource(ItemResource, "/path")`` registers a bare
+    # Resource class imperatively.  Like Form B, the ``ns`` receiver's Namespace/Api
+    # prefix is not composed (FLAW-272), so the synthesized registration is
+    # namespace-relative and carries an honest prefix-pending flag.
+    call_registrations = tuple(
+        reg
+        for match in route_call_matches
+        if (reg := _synthesize_call_registration(match, idx, router_group_info_by_var)) is not None
+    )
+    all_registrations = registrations + decorator_registrations + call_registrations
 
     for match in matches:
         if not isinstance(match.descriptor, ClassViewPattern):
@@ -508,7 +540,7 @@ def convert_class_view_matches(
         match_routes, match_gaps = _convert_class_view_match(
             match,
             match.descriptor,
-            registrations,
+            all_registrations,
             fn_by_fqn,
             class_by_fqn,
         )
@@ -516,6 +548,195 @@ def convert_class_view_matches(
         gaps.extend(match_gaps)
 
     return tuple(routes), tuple(gaps)
+
+
+def _synthesize_decorator_registration(
+    match: ProviderMatch,
+    router_group_info_by_var: Mapping[str, RouterGroupInfo] | None = None,
+) -> _ClassViewRegistration | None:
+    """Synthesize a class-view registration from a ``@decorator`` on a class (Form B).
+
+    ``@ns.route("/path")`` on a ``Resource`` subclass is a ``RouteDecorator`` match
+    whose ``source_fact`` targets the *class*.  The Namespace/Api prefix is composed
+    from ``router_group_info_by_var`` when the ``ns`` receiver resolves to a router
+    group with a known literal prefix (FLAW-272); otherwise the registration keeps an
+    honest namespace-prefix-pending gap so the route never silently claims a complete
+    URL it has not verified.  A dynamic (non-literal) URL yields ``None``; the class
+    then keeps its honest class-view gap.
+    """
+    descriptor = match.descriptor
+    fact = match.source_fact
+    if not isinstance(descriptor, RouteDecorator) or not isinstance(fact, DecoratorFact):
+        return None
+    url_rule = _extract_literal_arg(fact.args, descriptor.rule_arg)
+    if url_rule is None:
+        return None
+    methods_expr = (
+        _find_kwarg(fact.kwargs, descriptor.methods_kwarg)
+        if descriptor.methods_kwarg is not None
+        else None
+    )
+    class_fqn = fact.target_fqn
+    group_info, prefix_pending, prefix_receiver = _resolve_namespace_group(
+        match, router_group_info_by_var
+    )
+    return _ClassViewRegistration(
+        url_rule=url_rule,
+        class_name=class_fqn.rsplit(".", 1)[-1],
+        class_fqn=class_fqn,
+        endpoint=None,
+        methods_expr=methods_expr,
+        line=fact.location.line,
+        group_info=group_info,
+        namespace_prefix_pending=prefix_pending,
+        prefix_receiver=prefix_receiver,
+    )
+
+
+def _decorator_receiver(observed_fqn: str) -> str | None:
+    """Return the receiver name of a decorator FQN (``a.b.ns.route`` -> ``ns``)."""
+    parts = observed_fqn.rsplit(".", 2)
+    if len(parts) >= 2:
+        return parts[-2]
+    return None
+
+
+def _resolve_namespace_group(
+    match: ProviderMatch,
+    router_group_info_by_var: Mapping[str, RouterGroupInfo] | None,
+) -> tuple[RouterGroupInfo | None, bool, str | None]:
+    """Resolve a class-view registration's router-group (namespace) prefix (FLAW-272).
+
+    Returns ``(group_info, namespace_prefix_pending, prefix_receiver)``.  The receiver of
+    ``@ns.route`` / ``ns.add_resource`` (the ``ns`` variable) is resolved against the
+    router-group table with the same receiver-FQN logic the function-route path uses
+    (:func:`_router_group_for_receiver`), so a class-view registration composes its group
+    prefix exactly like a plain function route does.
+
+    The prefix is treated as composed ONLY when the receiver resolves to a group with a
+    *known literal* ``url_prefix``; otherwise the registration keeps its honest
+    ``namespace_prefix_pending`` gap.  This is the fail-safe: a group with no literal
+    prefix (e.g. a name-derived default prefix not yet modelled -- a FLAW-272 recall
+    follow-up) or a dynamic/unresolvable prefix stays an honest gap rather than an
+    unverified URL, never a silent wrong route.
+    """
+    receiver = _decorator_receiver(match.observed_fqn)
+    receiver_fqn = match.observed_fqn.rsplit(".", 1)[0] if "." in match.observed_fqn else None
+    info = _router_group_for_receiver(receiver_fqn, router_group_info_by_var)
+    if info is not None and info.url_prefix is not None:
+        return info, False, None
+    return None, True, receiver
+
+
+def resolve_route_call_class_view_fqn(match: ProviderMatch, idx: CodeIndex) -> str | None:
+    """Resolve the resource-class argument of an ``add_resource``-style call to a class FQN.
+
+    The class is passed as the ``view_func_kwarg`` keyword (``resource=Cls``) or as the
+    positional slot immediately before ``rule_arg`` (``add_resource(Cls, "/url")`` puts the
+    class at ``rule_arg - 1``).  Returns the class FQN resolved through the L1 symbol table,
+    or ``None`` when the argument is absent, not a bare dotted-name (e.g. a ``.as_view()``
+    call or a lambda), or unresolvable.  Callers gate Form A on this returning a *known*
+    ``ClassViewPattern`` class, so a non-class argument keeps its honest handler gap.
+    """
+    descriptor = match.descriptor
+    fact = match.source_fact
+    if not isinstance(descriptor, RouteCallPattern) or not isinstance(fact, CallEdge):
+        return None
+    expr = _find_call_kwarg(fact, descriptor.view_func_kwarg)
+    if expr is None and descriptor.rule_arg > 0:
+        expr = _find_call_arg_expr(fact, position=descriptor.rule_arg - 1)
+    if expr is None:
+        return None
+    tree = _parse_expression(expr)
+    if tree is None:
+        return None
+    parts = _attribute_name_parts(tree.body)
+    if parts is None:
+        return None
+    return _resolve_class_view_factory_fqn(parts, file=match.location.file, idx=idx)
+
+
+def _route_call_url_literals(fact: CallEdge, rule_arg: int) -> list[str]:
+    """Collect literal URL strings positionally from ``rule_arg`` onward.
+
+    ``add_resource(Cls, "/a", "/b")`` registers the class at *both* paths; the first is
+    modelled and the remainder surfaced as an honest multi-URL gap (FLAW-380).  Stops at
+    the first non-literal or absent positional argument.
+    """
+    urls: list[str] = []
+    position = rule_arg
+    while (expr := _find_call_arg_expr(fact, position=position)) is not None:
+        literal = _try_literal_string(expr)
+        if literal is None:
+            break
+        urls.append(literal)
+        position += 1
+    return urls
+
+
+def _synthesize_call_registration(
+    match: ProviderMatch,
+    idx: CodeIndex,
+    router_group_info_by_var: Mapping[str, RouterGroupInfo] | None = None,
+) -> _ClassViewRegistration | None:
+    """Synthesize a class-view registration from ``ns.add_resource(Cls, url)`` (Form A).
+
+    The imperative counterpart to Form B (``_synthesize_decorator_registration``): a
+    ``RouteCallPattern`` (``add_resource``) match whose resource argument is a bare class
+    Name resolving to a ``ClassViewPattern`` subclass.  The plain function-handler path
+    (``_convert_call_route``) cannot model a class handler, so the match is routed here.
+    Like Form B, the ``ns`` receiver's Namespace/Api prefix is not composed (FLAW-272), so
+    the URL is namespace-relative and the registration flags the prefix as pending.  A
+    dynamic (non-literal) URL or an unresolvable class yields ``None`` — the class then
+    keeps its honest class-view gap rather than a silently-dropped route.
+    """
+    descriptor = match.descriptor
+    fact = match.source_fact
+    if not isinstance(descriptor, RouteCallPattern) or not isinstance(fact, CallEdge):
+        return None
+    class_fqn = resolve_route_call_class_view_fqn(match, idx)
+    if class_fqn is None:
+        return None
+    urls = _route_call_url_literals(fact, descriptor.rule_arg)
+    if not urls:
+        return None
+    url_rule, *unmodeled = urls
+    group_info, prefix_pending, prefix_receiver = _resolve_namespace_group(
+        match, router_group_info_by_var
+    )
+    return _ClassViewRegistration(
+        url_rule=url_rule,
+        class_name=class_fqn.rsplit(".", 1)[-1],
+        class_fqn=class_fqn,
+        endpoint=None,
+        methods_expr=None,
+        line=fact.location.line,
+        unmodeled_urls=tuple(unmodeled),
+        group_info=group_info,
+        namespace_prefix_pending=prefix_pending,
+        prefix_receiver=prefix_receiver,
+    )
+
+
+def _dedup_class_registrations(
+    registrations: tuple[_ClassViewRegistration, ...],
+) -> tuple[_ClassViewRegistration, ...]:
+    """Drop duplicate registrations keyed by ``(class_fqn, url_rule)``.
+
+    A class registered by more than one source at the same URL (e.g. both
+    ``@ns.route("/x")`` and ``ns.add_resource(Cls, "/x")``) expands to the same
+    per-method routes; keeping the first collapses the duplicate while preserving
+    genuinely distinct URLs (a class registered at two different paths).
+    """
+    seen: set[tuple[str | None, str]] = set()
+    deduped: list[_ClassViewRegistration] = []
+    for reg in registrations:
+        key = (reg.class_fqn, reg.url_rule)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(reg)
+    return tuple(deduped)
 
 
 def _convert_class_view_match(
@@ -551,6 +772,10 @@ def _convert_class_view_match(
         class_registrations = unresolved_registrations
     if not class_registrations:
         return (), (_no_registration_gap(match),)
+    # FLAW-394: a class registered by BOTH ``@ns.route`` (Form B) and
+    # ``ns.add_resource`` (Form A) at the same URL yields two identical
+    # registrations; collapse them so each method-route is emitted once.
+    class_registrations = _dedup_class_registrations(class_registrations)
 
     routes: list[EnrichedRoute] = []
     gaps: list[AnalysisGap] = []
@@ -623,6 +848,10 @@ def _convert_class_view_registration(
         for method in _ordered_methods(descriptor.method_map)
         if method in effective_methods
     )
+    if reg.unmodeled_urls:
+        gaps.append(_multi_url_registration_gap(match, class_fqn, reg.unmodeled_urls))
+    if reg.namespace_prefix_pending:
+        gaps.append(_namespace_prefix_gap(match, class_fqn, reg.prefix_receiver))
     return routes, tuple(gaps)
 
 
@@ -636,6 +865,9 @@ class _ClassViewRegistration:
         "group_info",
         "line",
         "methods_expr",
+        "namespace_prefix_pending",
+        "prefix_receiver",
+        "unmodeled_urls",
         "url_rule",
     )
 
@@ -649,6 +881,9 @@ class _ClassViewRegistration:
         methods_expr: str | None,
         line: int,
         group_info: RouterGroupInfo | None = None,
+        unmodeled_urls: tuple[str, ...] = (),
+        namespace_prefix_pending: bool = False,
+        prefix_receiver: str | None = None,
     ) -> None:
         self.url_rule = url_rule
         self.class_name = class_name
@@ -656,10 +891,24 @@ class _ClassViewRegistration:
         self.endpoint = endpoint
         self.methods_expr = methods_expr
         self.line = line
+        # Additional URL paths from a multi-URL registration
+        # (``routes=["/a", "/b"]``) that are recognized but NOT yet modelled as
+        # their own routes (FLAW-288).  Carried so the conversion emits an
+        # honest AnalysisGap for them rather than dropping them silently
+        # (FLAW-380).
+        self.unmodeled_urls = unmodeled_urls
         # Router-group (blueprint) the registration call attributes the route
         # to — resolved from the call receiver or a blueprint argument at the
         # registration call site (FLAW-166).
         self.group_info = group_info
+        # FLAW-286 Form B: this registration was synthesized from a ``@ns.route``
+        # decorator whose ``ns`` receiver could not be resolved to its library
+        # type, so the URL is namespace-relative and the Namespace/Api prefix is
+        # not composed.  When set, the conversion emits an honest prefix gap
+        # (FLAW-272) rather than claiming a complete URL.
+        self.namespace_prefix_pending = namespace_prefix_pending
+        # The decorator receiver name (e.g. ``ns``) for the prefix gap message.
+        self.prefix_receiver = prefix_receiver
 
 
 def _find_class_view_registrations(
@@ -795,11 +1044,18 @@ def _parse_class_view_registration_args(
 ) -> _ClassViewRegistration | None:
     """Parse route-call arguments into a class-view registration record.
 
-    Looks for: a literal URL string (or a single-element list containing
-    one, e.g. ``routes=["/path"]``), a ``ClassName.<view_method>("endpoint")``
+    Looks for: a literal URL string (or a list of them, e.g.
+    ``routes=["/a", "/b"]``), a ``ClassName.<view_method>("endpoint")``
     expression, and an optional methods list.
+
+    Multi-URL lists (``len > 1``) are recognized here: the first URL is
+    modelled and the remainder is carried on ``unmodeled_urls`` so the
+    caller emits an honest AnalysisGap (FLAW-380) instead of misclassifying
+    the list as a methods argument and dropping the whole registration
+    silently.  Modelling *every* URL of the list is FLAW-288.
     """
     url_rule: str | None = None
+    unmodeled_urls: tuple[str, ...] = ()
     class_name: str | None = None
     class_fqn: str | None = None
     endpoint: str | None = None
@@ -825,11 +1081,14 @@ def _parse_class_view_registration_args(
 
         list_val = _try_literal_list(a)
         if list_val is not None:
-            # Distinguish URL-path lists (routes=["/path"]) from HTTP
+            # Distinguish URL-path lists (routes=["/path", ...]) from HTTP
             # method lists (methods=["GET", "POST"]).  URL paths start
             # with "/" — HTTP methods never do.
-            if url_rule is None and _is_url_list(list_val):
-                url_rule = list_val[0]
+            if url_rule is None and _is_url_path_list(list_val):
+                # Model the first URL; surface the rest as a gap (FLAW-380).
+                deduped = tuple(dict.fromkeys(list_val))
+                url_rule = deduped[0]
+                unmodeled_urls = deduped[1:]
             else:
                 methods_expr = a
             continue
@@ -857,12 +1116,20 @@ def _parse_class_view_registration_args(
         methods_expr=methods_expr,
         line=line,
         group_info=group_info,
+        unmodeled_urls=unmodeled_urls,
     )
 
 
-def _is_url_list(values: list[str]) -> bool:
-    """Return True when *values* is a single-element list containing a URL path."""
-    return len(values) == 1 and values[0].startswith("/")
+def _is_url_path_list(values: list[str]) -> bool:
+    """Return True when *values* is a non-empty list of URL paths.
+
+    URL paths start with ``/``; HTTP method names (``GET``/``POST``/...) never
+    do, which is what distinguishes a ``routes=[...]`` argument from a
+    ``methods=[...]`` argument.  Length is not constrained — a multi-element
+    URL list (``routes=["/a", "/b"]``) is a URL list too (FLAW-380); the
+    caller decides what to model vs. surface as a gap.
+    """
+    return len(values) > 0 and all(v.startswith("/") for v in values)
 
 
 def _parse_view_factory_expr(
@@ -1016,6 +1283,61 @@ def _no_registration_gap(match: ProviderMatch) -> AnalysisGap:
         message=(f"Class-based view {match.observed_fqn} has no route-call registration"),
         affected_file=match.location.file,
         source_error="class_view_conversion: no route-call registration found",
+        origin_phase="route_conversion",
+        origin_provider=match.provider_id,
+    )
+
+
+def _multi_url_registration_gap(
+    match: ProviderMatch,
+    class_fqn: str,
+    unmodeled_urls: tuple[str, ...],
+) -> AnalysisGap:
+    """Gap for a multi-URL class-view registration whose extra URLs are not modelled.
+
+    ``register_view(bp, routes=["/a", "/b"], view_func=V.as_view(...))`` — the
+    first URL is modelled as a route; the remaining URLs are recognized but
+    each needs its own route (FLAW-288).  Emitting this gap keeps the miss
+    honest instead of dropping the extra URLs silently (FLAW-380).
+    """
+    url_list = ", ".join(unmodeled_urls)
+    return AnalysisGap(
+        kind=GapKind.INFERENCE_FAILURE,
+        message=(
+            f"Class-based view {class_fqn} is registered on "
+            f"{len(unmodeled_urls)} additional URL(s) not yet modelled as "
+            f"routes: {url_list}"
+        ),
+        affected_file=match.location.file,
+        source_error="class_view_conversion: multi-URL registration partially modelled",
+        origin_phase="route_conversion",
+        origin_provider=match.provider_id,
+    )
+
+
+def _namespace_prefix_gap(
+    match: ProviderMatch,
+    class_fqn: str,
+    receiver: str | None,
+) -> AnalysisGap:
+    """Gap for a Form-B route modelled with a namespace-relative URL (FLAW-286→272).
+
+    ``@ns.route("/path")`` on a ``Resource`` is modelled with its decorator-local
+    URL, but the real URL is ``Api(prefix) + Namespace(path) + add_namespace(path) +
+    /path``.  Composing that prefix needs receiver/value-flow resolution of the
+    namespace (FLAW-272).  Emitting this gap keeps the route honest instead of
+    silently claiming a complete URL.
+    """
+    via = f" via `{receiver}`" if receiver else ""
+    return AnalysisGap(
+        kind=GapKind.INFERENCE_FAILURE,
+        message=(
+            f"Class-based view {class_fqn} route(s) modelled with a "
+            f"namespace-relative URL{via}; the Namespace/Api URL prefix is not "
+            f"composed"
+        ),
+        affected_file=match.location.file,
+        source_error="class_view_conversion: namespace prefix not composed",
         origin_phase="route_conversion",
         origin_provider=match.provider_id,
     )

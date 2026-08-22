@@ -31,6 +31,12 @@ if TYPE_CHECKING:
     from flawed._index._types import AssignmentFact
 
 _PASS_NAME = "basedpyright_type_enrichment"
+# 0.4.0 (FLAW-329): the probe pins its analysis interpreter — every basedpyright
+# invocation now receives --pythonpath <engine interpreter>, so third-party import
+# resolution no longer varies with the launcher's PATH/VIRTUAL_ENV (uv run vs a
+# bare shell vs an IDE previously resolved different environments, flipping
+# receiver-type recognition non-deterministically). Bumping invalidates caches
+# recorded under PATH-dependent resolution so they recompute deterministically.
 # 0.3.0 (FLAW-268): the query-count batch split was removed — basedpyright now
 # runs as a SINGLE invocation over all probe files. basedpyright is stateless
 # across subprocesses and re-binds the whole project on every run, so the old
@@ -40,7 +46,7 @@ _PASS_NAME = "basedpyright_type_enrichment"
 # 120 s and configurable. Bumping the oracle version invalidates caches recorded
 # with the old degraded facts so they recompute. (0.2.0: per-file query batching
 # replaced the all-or-nothing query/probe-file cap, FLAW-125.)
-_PASS_VERSION = "0.3.0"
+_PASS_VERSION = "0.4.0"
 BASEDPYRIGHT_ORACLE_VERSION = _PASS_VERSION
 _REVEAL_RE = re.compile(r'^Type of "(.+)" is "(.+)"$')
 _TEXT_REVEAL_RE = re.compile(
@@ -261,7 +267,18 @@ class TypeEnrichmentIndex:
 
 
 class BasedPyrightOracle:
-    """Subprocess-backed declared-type oracle using basedpyright reveal diagnostics."""
+    """Subprocess-backed declared-type oracle using basedpyright reveal diagnostics.
+
+    The probe pins its analysis interpreter: every invocation passes
+    ``--pythonpath`` with the engine's own interpreter (``sys.executable`` unless
+    overridden), so third-party import resolution never depends on the caller's
+    ``PATH``/``VIRTUAL_ENV`` (FLAW-329). Before the pin, ``uv run`` vs a bare
+    shell vs an IDE could each resolve a different environment and flip
+    receiver-type recognition. Deliberate non-choices: ``--pythonversion`` is not
+    pinned (it follows the pinned interpreter deterministically) and
+    ``--pythonplatform`` is not pinned (host-truthful stdlib typing; the
+    divergence class here is launch-context, not cross-OS).
+    """
 
     __slots__ = (
         "_command",
@@ -269,6 +286,7 @@ class BasedPyrightOracle:
         "_max_queries",
         "_max_source_files",
         "_max_workspace_bytes",
+        "_python_path",
         "_timeout_seconds",
     )
 
@@ -276,6 +294,7 @@ class BasedPyrightOracle:
         self,
         *,
         command: Sequence[str] | None = None,
+        python_path: str | None = None,
         timeout_seconds: int = _DEFAULT_BASEDPYRIGHT_TIMEOUT_SECONDS,
         max_queries: int = _DEFAULT_BASEDPYRIGHT_MAX_QUERIES,
         max_probe_files: int = _DEFAULT_BASEDPYRIGHT_MAX_PROBE_FILES,
@@ -283,6 +302,7 @@ class BasedPyrightOracle:
         max_workspace_bytes: int = _DEFAULT_BASEDPYRIGHT_MAX_WORKSPACE_BYTES,
     ) -> None:
         self._command = tuple(command or (sys.executable, "-m", "basedpyright"))
+        self._python_path = python_path or sys.executable
         self._timeout_seconds = timeout_seconds
         self._max_queries = max_queries
         self._max_probe_files = max_probe_files
@@ -345,7 +365,12 @@ class BasedPyrightOracle:
             return TypeEnrichmentIndex(errors=prep_errors)
         try:
             completed = managed_process.run(
-                (*self._command, *(str(path) for path in probe_files)),
+                (
+                    *self._command,
+                    "--pythonpath",
+                    self._python_path,
+                    *(str(path) for path in probe_files),
+                ),
                 cwd=workspace,
                 capture_output=True,
                 text=True,
@@ -717,6 +742,12 @@ def _write_default_probe_config(workspace: Path) -> None:
     basedpyright avoids serializing large volumes of unrelated diagnostics.
     Existing target configuration wins because it may be required for correct
     import paths or analysis settings.
+
+    Interpreter selection is NOT left to configuration: the oracle always passes
+    ``--pythonpath`` on the command line (which takes precedence in basedpyright),
+    so target config governs diagnostics and import paths only. A target's
+    own ``venvPath`` could never work here anyway — the probe workspace copy excludes
+    ``.venv`` (``_COPY_EXCLUDES``).
     """
     if (workspace / "pyrightconfig.json").exists():
         return

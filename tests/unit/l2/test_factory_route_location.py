@@ -7,7 +7,7 @@ the ``@login_manager.unauthorized_handler`` decorator immediately preceding them
 all pointed at line 614 and were non-navigable).
 
 Root cause was route *location-attribution* in L2, NOT the L1 function-location
-bug the original ticket hypothesised: L1 always recorded each nested ``def`` and
+bug the original ticket suspected: L1 always recorded each nested ``def`` and
 decorator on its correct line (verified directly via the structural extractor).
 FLAW-301's AST-only ``_index`` rewrite fixed the downstream attribution. Verified
 fixed on the real-world repo (8/8 nested routes correctly located,
@@ -41,11 +41,6 @@ def _factory_routes(repo: RepoView) -> list:
     return [r for r in repo.routes if r.endpoint in _FACTORY_ENDPOINTS]
 
 
-@pytest.mark.xfail(
-    reason="FLAW-362: nested factory @app.route detection regressed; exposed by the "
-    "fixture regen (stale fixtures had masked it). Remove this xfail when routes return.",
-    strict=True,
-)
 def test_all_nested_routes_detected(factory_decorator_routes: RepoView) -> None:
     """FN guard: every nested route is still extracted (none lost to the factory)."""
     endpoints = {r.endpoint for r in _factory_routes(factory_decorator_routes)}

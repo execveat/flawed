@@ -8,7 +8,7 @@ Covers two factory-style patterns:
 
 from flask import Blueprint, Flask
 
-from .views import LoginView, LogoutView, ProfileView
+from .views import LoginView, LogoutView, ProfileView, TopicView
 
 app = Flask(__name__)
 auth = Blueprint("auth", __name__)
@@ -43,5 +43,22 @@ def setup_profile_views():
     register_view(auth, routes=["/profile"], view_func=ProfileView.as_view("profile"))
 
 
+def setup_topic_views():
+    """Register a topic view via register_view with a MULTI-URL list (pattern 3).
+
+    ``routes=["/topic/<int:topic_id>", "/topic/<int:topic_id>-<slug>"]`` — a
+    len>1 URL list (a forum app's forum/topic/category idiom). The conversion
+    pipeline models only the first URL today (FLAW-288 owns modelling every
+    URL); it MUST emit an AnalysisGap for the unmodelled remainder rather than
+    dropping them silently (FLAW-380).
+    """
+    register_view(
+        auth,
+        routes=["/topic/<int:topic_id>", "/topic/<int:topic_id>-<slug>"],
+        view_func=TopicView.as_view("topic"),
+    )
+
+
 register_auth_views(app)
 setup_profile_views()
+setup_topic_views()

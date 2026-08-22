@@ -42,6 +42,7 @@ def _provider_fqn_aliases(provider: Provider, idx: CodeIndex) -> dict[str, str]:
     aliases = dict(provider.fqn_aliases)
     aliases.update(_instance_method_aliases(provider, idx, aliases))
     aliases.update(_local_typed_instance_method_aliases(provider, idx, aliases))
+    aliases.update(_local_constructor_instance_method_aliases(provider, idx, aliases))
     return aliases
 
 
@@ -68,14 +69,9 @@ def _instance_method_aliases(
             if target_name is None:
                 continue
 
-            constructor_expr = _call_callee_expr(edge.source_expr)
-            if constructor_expr is None:
-                continue
-
-            constructor_fqn = idx.symbols.resolve(constructor_expr, edge.source_location.file)
+            constructor_fqn = _resolved_constructor_fqn(edge, idx, base_aliases)
             if constructor_fqn is None:
-                constructor_fqn = constructor_expr
-            constructor_fqn = canonicalize_fqn(constructor_fqn, base_aliases)
+                continue
 
             method_names = descriptor_methods.get(constructor_fqn)
             if method_names is None:
@@ -145,17 +141,102 @@ def _local_typed_instance_method_aliases(
     return aliases
 
 
+def _local_constructor_instance_method_aliases(
+    provider: Provider,
+    idx: CodeIndex,
+    base_aliases: dict[str, str],
+) -> dict[str, str]:
+    """Bridge function-local constructor assignments back to provider methods.
+
+    L1 resolves calls on local variables to structural pseudo-FQNs such as
+    ``module.create_app.<locals>.app.route``.  A common application-factory
+    shape assigns the framework object from a provider constructor *without* a
+    type annotation (``app = Provider(...)`` inside a factory function).  Neither
+    :func:`_instance_method_aliases` (module scope only) nor
+    :func:`_local_typed_instance_method_aliases` (annotation required) bridges
+    that object, so its decorator-registered views were silently dropped
+    (FLAW-362).  This helper resolves the assignment's constructor callee --
+    exactly as the module-level bridge does -- at function-local scope, needing
+    no annotation.
+    """
+    descriptor_methods = _provider_descriptor_methods(provider)
+    if not descriptor_methods:
+        return {}
+
+    local_receivers = _local_call_receiver_keys(idx)
+    if not local_receivers:
+        return {}
+
+    fns_with_receivers: dict[str, set[str]] = {}
+    for fn_fqn, receiver_var in local_receivers:
+        fns_with_receivers.setdefault(fn_fqn, set()).add(receiver_var)
+
+    aliases: dict[str, str] = {}
+    for fn_fqn, receiver_names in fns_with_receivers.items():
+        for edge in _value_flow_for_function(idx, fn_fqn):
+            if edge.kind not in {FlowKind.ASSIGN, FlowKind.ANNOTATED_ASSIGN}:
+                continue
+
+            target_name = _simple_name(edge.target_expr)
+            if target_name is None or target_name not in receiver_names:
+                continue
+
+            constructor_fqn = _resolved_constructor_fqn(edge, idx, base_aliases)
+            if constructor_fqn is None:
+                continue
+
+            method_names = descriptor_methods.get(constructor_fqn)
+            if method_names is None:
+                continue
+
+            local_fqn = f"{fn_fqn}.<locals>.{target_name}"
+            for method_name in method_names:
+                aliases[f"{local_fqn}.{method_name}"] = f"{constructor_fqn}.{method_name}"
+    return aliases
+
+
+def _resolved_constructor_fqn(
+    edge: ValueFlowEdge,
+    idx: CodeIndex,
+    base_aliases: dict[str, str],
+) -> str | None:
+    """Resolve an assignment edge's RHS constructor call to a canonical FQN.
+
+    Returns ``None`` when the source expression is not a call.  Shared by the
+    module-level and function-local constructor bridges so both recognise
+    provider constructors identically.
+    """
+    constructor_expr = _call_callee_expr(edge.source_expr)
+    if constructor_expr is None:
+        return None
+    constructor_fqn = idx.symbols.resolve(constructor_expr, edge.source_location.file)
+    if constructor_fqn is None:
+        constructor_fqn = constructor_expr
+    return canonicalize_fqn(constructor_fqn, base_aliases)
+
+
 def _local_call_receiver_keys(idx: CodeIndex) -> frozenset[tuple[str, str]]:
+    """``(defining_fn_fqn, receiver_var)`` for each local-receiver method call.
+
+    L1 records a call on a local receiver with a callee FQN of the form
+    ``{defining_fn}.<locals>.{var}.{method...}``.  The receiver ``var`` is a
+    local of ``defining_fn`` -- the scope named in the FQN -- which is NOT
+    always the *calling* function: a ``@app.route`` decorator on a view nested
+    in a factory is attributed to the view, yet ``app`` is a local of the
+    enclosing factory.  Parse the defining scope structurally from the callee
+    FQN's last ``.<locals>.`` boundary rather than assuming it equals the
+    caller, so cross-scope receivers (decorators especially) are still found.
+    """
     keys: set[tuple[str, str]] = set()
     for edge in idx.call_graph.edges:
         if edge.callee_fqn is None:
             continue
-        prefix = f"{edge.caller_fqn}.<locals>."
-        if not edge.callee_fqn.startswith(prefix):
+        defining_fn, separator, tail = edge.callee_fqn.rpartition(".<locals>.")
+        if not separator:
             continue
-        receiver_name = edge.callee_fqn.removeprefix(prefix).split(".", maxsplit=1)[0]
+        receiver_name = tail.split(".", maxsplit=1)[0]
         if receiver_name:
-            keys.add((edge.caller_fqn, receiver_name))
+            keys.add((defining_fn, receiver_name))
     return frozenset(keys)
 
 

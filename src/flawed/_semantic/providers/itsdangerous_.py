@@ -17,6 +17,8 @@ captures data flow through these calls.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from flawed._semantic.providers._base import (
     CheckKind,
     FlowPropagatorPattern,
@@ -34,6 +36,22 @@ class ItsdangerousProvider(Provider):
         library="itsdangerous",
         library_fqn="itsdangerous",
     )
+
+    # Root re-export canonicalization. Real code imports the serializers/signers
+    # from the package root (``from itsdangerous import URLSafeTimedSerializer``),
+    # so L1 resolves the constructor to ``itsdangerous.URLSafeTimedSerializer`` --
+    # but the checks/propagators below are declared on the canonical submodule
+    # FQN (``itsdangerous.url_safe.URLSafeTimedSerializer``). Without these
+    # aliases, constructor-bound receiver-type resolution (FLAW-328) recovers the
+    # root form and never matches, so ``s.loads(...)`` is not seen as TOKEN_VERIFY.
+    fqn_aliases: ClassVar[dict[str, str]] = {
+        "itsdangerous.Signer": "itsdangerous.signer.Signer",
+        "itsdangerous.TimestampSigner": "itsdangerous.timed.TimestampSigner",
+        "itsdangerous.Serializer": "itsdangerous.serializer.Serializer",
+        "itsdangerous.TimedSerializer": "itsdangerous.timed.TimedSerializer",
+        "itsdangerous.URLSafeSerializer": "itsdangerous.url_safe.URLSafeSerializer",
+        "itsdangerous.URLSafeTimedSerializer": "itsdangerous.url_safe.URLSafeTimedSerializer",
+    }
 
     # =================================================================
     # Security checks -- signing and verification

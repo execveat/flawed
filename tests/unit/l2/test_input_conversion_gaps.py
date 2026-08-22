@@ -498,7 +498,7 @@ def _route(url_rule: str, handler_record: FunctionRecord) -> Route:
         handler=convert_function(handler_record),
         group=None,
         location=Location(file="app.py", line=10, column=0),
-        provenance=Provenance(source_layer="L2", interpreter="test", confidence=1.0),
+        provenance=Provenance(source_layer="L2", origin_phase="test", confidence=1.0),
     )
     object.__setattr__(route, "_provider_id", "input-gap")
     return route
@@ -516,7 +516,7 @@ def _input_read(
         function=cast("Any", handler),
         location=Location(file="app.py", line=21, column=0),
         expression="item_id",
-        provenance=Provenance(source_layer="L2", interpreter="test", confidence=1.0),
+        provenance=Provenance(source_layer="L2", origin_phase="test", confidence=1.0),
         value_type=value_type,
     )
 
@@ -529,7 +529,7 @@ def _taint_sink(handler: object) -> TaintSink:
         expression="send_file(path)",
         argument_location=Location(file="app.py", line=22, column=10),
         argument_expression="path",
-        provenance=Provenance(source_layer="L2", interpreter="test", confidence=1.0),
+        provenance=Provenance(source_layer="L2", origin_phase="test", confidence=1.0),
     )
 
 

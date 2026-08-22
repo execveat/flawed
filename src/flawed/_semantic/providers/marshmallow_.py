@@ -19,6 +19,8 @@ FlowPropagatorPattern for data flow through serialization/deserialization.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from flawed._semantic.providers._base import (
     CheckKind,
     FlowPropagatorPattern,
@@ -36,6 +38,15 @@ class MarshmallowProvider(Provider):
         library="marshmallow",
         library_fqn="marshmallow",
     )
+
+    # Root re-export canonicalization (see FLAW-328). ``Schema`` is the
+    # documented package-root import (``from marshmallow import Schema``), so a
+    # subclass' base and any constructor-bound receiver resolve to
+    # ``marshmallow.Schema`` while the checks below are declared on the canonical
+    # submodule FQN ``marshmallow.schema.Schema``.
+    fqn_aliases: ClassVar[dict[str, str]] = {
+        "marshmallow.Schema": "marshmallow.schema.Schema",
+    }
 
     # =================================================================
     # EP-4: Security checks -- validation

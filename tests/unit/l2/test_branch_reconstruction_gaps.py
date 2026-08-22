@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 
 _EMPTY_FUNCTIONS = ConcreteFunctionCollection(())
-_PROVENANCE = Provenance(source_layer="L2", interpreter="test", confidence=1.0)
+_PROVENANCE = Provenance(source_layer="L2", origin_phase="test", confidence=1.0)
 
 
 class _IndexWithCfg:

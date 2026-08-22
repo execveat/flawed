@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 _PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="membership_inputs",
+    origin_phase="membership_inputs",
     confidence=0.9,
     supporting_facts=("membership test (`key in container`) on a provider identity container",),
 )

@@ -1,8 +1,8 @@
 """Layer 2: Semantic Layer — Framework-specific interpretation.
 
 This package transforms raw Code Index facts into framework-aware domain objects.
-It runs per-detection and is extensible via interpreter plugins (one per framework
-concept: routes, request reads, effects, security checks, hooks, etc.).
+It runs per scan and is extensible via framework providers (one per framework or
+library) declaring routes, request reads, effects, security checks, hooks, etc.
 
 The Semantic Layer consumes Layer 1 (Code Index) data and produces typed domain
 objects that the Rule API (Layer 3) queries against.
@@ -107,7 +107,11 @@ from flawed._semantic._provider_engine import (
     discover_builtin_provider_classes,
 )
 from flawed._semantic._proxy_flow import convert_proxy_flow_matches
-from flawed._semantic._route_conversion import convert_class_view_matches, convert_route_match
+from flawed._semantic._route_conversion import (
+    convert_class_view_matches,
+    convert_route_match,
+    resolve_route_call_class_view_fqn,
+)
 from flawed._semantic._safe_generated_url_conversion import convert_safe_generated_url_matches
 from flawed._semantic._scope import ConcreteCodeScope, dedupe_gaps
 from flawed._semantic._sink_conversion import convert_sink_match
@@ -115,7 +119,12 @@ from flawed._semantic._structural_url_guard import convert_structural_url_guards
 from flawed._semantic._table_dispatch import infer_table_dispatch_edges
 from flawed._semantic._type_disagreement_conversion import convert_type_disagreements
 from flawed._semantic._validation_guard_conversion import convert_validation_guard_matches
-from flawed._semantic.providers import ClassViewPattern, HookType
+from flawed._semantic.providers import (
+    ClassViewPattern,
+    HookType,
+    RouteCallPattern,
+    RouteDecorator,
+)
 from flawed.conditions import Condition, ConditionKind, DenialKind, GuardClassification
 from flawed.core import AnalysisGap, GapKind
 
@@ -907,6 +916,39 @@ class ProviderConversionResult:
     dispatch_edges: list[DispatchEdge]
 
 
+def _is_class_route_decorator(match: ProviderMatch, class_view_class_fqns: set[str]) -> bool:
+    """True if *match* is a route decorator targeting a class-view class (FLAW-286 Form B).
+
+    ``@ns.route(...)`` on a ``Resource`` subclass targets a class that also has a
+    ClassViewPattern match; it must be expanded per-method by the class-view
+    converter, not routed to the function-handler path (whose "handler not found"
+    gap would be a false positive for a class target).
+    """
+    return (
+        isinstance(match.descriptor, RouteDecorator)
+        and getattr(match.source_fact, "target_fqn", None) in class_view_class_fqns
+    )
+
+
+def _is_class_view_route_call(
+    match: ProviderMatch, class_view_class_fqns: set[str], idx: CodeIndex
+) -> bool:
+    """True if *match* is an ``add_resource``-style call registering a class-view class.
+
+    ``ns.add_resource(ItemResource, "/x")`` (FLAW-286 Form A / FLAW-394) is a
+    ``RouteCallPattern`` match whose resource argument is a bare class Name that also has a
+    ``ClassViewPattern`` match.  The plain function-handler path cannot model a class, so —
+    exactly like Form B (``_is_class_route_decorator``) — route it to the class-view
+    converter for per-method expansion.  Gated on the resource resolving to a KNOWN
+    class-view class, so a non-class ``add_resource``/``add_url_rule`` argument still flows
+    to the function path and keeps its honest handler gap (no silent miss).
+    """
+    return (
+        isinstance(match.descriptor, RouteCallPattern)
+        and resolve_route_call_class_view_fqn(match, idx) in class_view_class_fqns
+    )
+
+
 def _convert_provider_observations(
     matches: tuple[ProviderMatch, ...],
     *,
@@ -932,7 +974,6 @@ def _convert_provider_observations(
     )
     dispatch_matches: list[ProviderMatch] = []
     dependency_matches: list[ProviderMatch] = []
-    class_view_matches: list[ProviderMatch] = []
 
     propagator_result = convert_flow_propagator_matches(matches)
     result.flow_propagators.extend(propagator_result.propagators)
@@ -961,6 +1002,37 @@ def _convert_provider_observations(
     for fqn, values in structural_guard_result.validated_values_by_function.items():
         result.validated_values_by_function[fqn].extend(values)
 
+    # FLAW-286 Form B: ``@ns.route`` on a ``Resource`` class produces a
+    # ``RouteDecorator`` match whose target is the *class*.  Route those matches to
+    # the class-view converter (per-method expansion) instead of the
+    # function-handler path — the class is not a function handler, so that path's
+    # "handler not found" gap (mode-1) is always wrong here.  ``class_view_class_fqns``
+    # is the set of classes that have a ClassViewPattern match to correlate against.
+    class_view_class_fqns = {
+        match.observed_fqn
+        for match in matches
+        if match.phase is ProviderPhase.ROUTES and isinstance(match.descriptor, ClassViewPattern)
+    }
+    class_view_matches = [
+        match
+        for match in matches
+        if match.phase is ProviderPhase.ROUTES and isinstance(match.descriptor, ClassViewPattern)
+    ]
+    class_route_decorator_matches = tuple(
+        match
+        for match in matches
+        if match.phase is ProviderPhase.ROUTES
+        and _is_class_route_decorator(match, class_view_class_fqns)
+    )
+    # FLAW-394 Form A: ``ns.add_resource(Cls, "/path")`` calls whose resource is a
+    # class-view class — routed to the class-view converter, not the function path.
+    class_route_call_matches = tuple(
+        match
+        for match in matches
+        if match.phase is ProviderPhase.ROUTES
+        and _is_class_view_route_call(match, class_view_class_fqns, idx)
+    )
+
     for match in matches:
         if match.phase is not ProviderPhase.ROUTES:
             _collect_non_route_observation(
@@ -973,23 +1045,32 @@ def _convert_provider_observations(
                 dependency_matches=dependency_matches,
             )
             continue
-
-        if isinstance(match.descriptor, ClassViewPattern):
-            class_view_matches.append(match)
-        else:
-            converted_route, route_gaps = convert_route_match(
-                match,
-                l1_fn_by_fqn,
-                router_group_info_by_var,
-                idx=idx,
-            )
-            result.gaps.extend(route_gaps)
-            if converted_route is not None:
-                result.routes.append(converted_route)
+        # Class-view matches and their Form-B route decorators / Form-A add_resource
+        # calls are handled together below; everything else is a plain-route conversion.
+        if (
+            isinstance(match.descriptor, ClassViewPattern)
+            or _is_class_route_decorator(match, class_view_class_fqns)
+            or _is_class_view_route_call(match, class_view_class_fqns, idx)
+        ):
+            continue
+        converted_route, route_gaps = convert_route_match(
+            match,
+            l1_fn_by_fqn,
+            router_group_info_by_var,
+            idx=idx,
+        )
+        result.gaps.extend(route_gaps)
+        if converted_route is not None:
+            result.routes.append(converted_route)
 
     if class_view_matches:
         cv_routes, cv_gaps = convert_class_view_matches(
-            tuple(class_view_matches), idx, l1_fn_by_fqn, router_group_info_by_var
+            tuple(class_view_matches),
+            idx,
+            l1_fn_by_fqn,
+            router_group_info_by_var,
+            class_route_decorator_matches,
+            class_route_call_matches,
         )
         result.routes.extend(cv_routes)
         result.gaps.extend(cv_gaps)

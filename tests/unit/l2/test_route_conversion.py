@@ -37,7 +37,9 @@ from flawed._semantic._provider_engine import (
     ProviderPhase,
 )
 from flawed._semantic._route_conversion import (
-    _is_url_list,
+    _ClassViewRegistration,
+    _dedup_class_registrations,
+    _is_url_path_list,
     _parse_class_view_registration_args,
     convert_route_match,
 )
@@ -1145,27 +1147,32 @@ class TestConcreteRouteCollectionFilters:
 # =====================================================================
 
 
-class TestIsUrlList:
-    """_is_url_list distinguishes URL-path lists from HTTP method lists."""
+class TestIsUrlPathList:
+    """_is_url_path_list distinguishes URL-path lists from HTTP method lists."""
 
     def test_single_url_path_is_url_list(self) -> None:
-        assert _is_url_list(["/profile"]) is True
+        assert _is_url_path_list(["/profile"]) is True
 
     def test_single_url_with_params_is_url_list(self) -> None:
-        assert _is_url_list(["/users/<int:id>"]) is True
+        assert _is_url_path_list(["/users/<int:id>"]) is True
 
     def test_empty_list_is_not_url(self) -> None:
-        assert _is_url_list([]) is False
+        assert _is_url_path_list([]) is False
 
-    def test_multi_element_list_is_not_url(self) -> None:
-        assert _is_url_list(["/a", "/b"]) is False
+    def test_multi_element_url_list_is_url_list(self) -> None:
+        # FLAW-380: a len>1 URL list is a URL list too (was previously rejected,
+        # which misclassified it as a methods arg and dropped the registration).
+        assert _is_url_path_list(["/a", "/b"]) is True
 
     def test_http_methods_are_not_url(self) -> None:
-        assert _is_url_list(["GET"]) is False
-        assert _is_url_list(["GET", "POST"]) is False
+        assert _is_url_path_list(["GET"]) is False
+        assert _is_url_path_list(["GET", "POST"]) is False
 
     def test_non_path_string_is_not_url(self) -> None:
-        assert _is_url_list(["plain"]) is False
+        assert _is_url_path_list(["plain"]) is False
+
+    def test_mixed_url_and_method_is_not_url(self) -> None:
+        assert _is_url_path_list(["/a", "GET"]) is False
 
 
 class TestClassViewRegistrationUrlFromList:
@@ -1200,6 +1207,51 @@ class TestClassViewRegistrationUrlFromList:
         args = ["bp", "some_var"]
         reg = _parse_class_view_registration_args(args, 10, frozenset({"as_view"}))
         assert reg is None
+
+
+class TestDedupClassRegistrations:
+    """FLAW-394: a class registered by both Form A (add_resource) and Form B (@ns.route)
+    at the same URL must yield each method-route once; distinct URLs are preserved."""
+
+    @staticmethod
+    def _reg(class_fqn: str, url_rule: str, line: int) -> _ClassViewRegistration:
+        return _ClassViewRegistration(
+            url_rule=url_rule,
+            class_name=class_fqn.rsplit(".", 1)[-1],
+            class_fqn=class_fqn,
+            endpoint=None,
+            methods_expr=None,
+            line=line,
+        )
+
+    def test_same_class_same_url_collapses(self) -> None:
+        """Two registrations for the same (class, url) — e.g. a dual-registered class —
+        collapse to one so per-method routes are not duplicated."""
+        regs = (
+            self._reg("m.C", "/x", 1),
+            self._reg("m.C", "/x", 2),
+        )
+        deduped = _dedup_class_registrations(regs)
+        assert len(deduped) == 1
+        assert deduped[0].url_rule == "/x"
+
+    def test_same_class_distinct_urls_preserved(self) -> None:
+        """A class legitimately registered at two different paths keeps both route sets."""
+        regs = (
+            self._reg("m.C", "/x", 1),
+            self._reg("m.C", "/y", 2),
+        )
+        deduped = _dedup_class_registrations(regs)
+        assert {r.url_rule for r in deduped} == {"/x", "/y"}
+
+    def test_distinct_classes_same_url_preserved(self) -> None:
+        """Different classes at the same URL are distinct registrations (not duplicates)."""
+        regs = (
+            self._reg("m.C", "/x", 1),
+            self._reg("m.D", "/x", 2),
+        )
+        deduped = _dedup_class_registrations(regs)
+        assert {r.class_fqn for r in deduped} == {"m.C", "m.D"}
 
 
 # =====================================================================
@@ -1271,7 +1323,7 @@ def _make_stub_function(fqn: str) -> Function:
         location=Location(file="app.py", line=1, column=0, end_line=5, end_column=0),
         provenance=Provenance(
             source_layer="L2",
-            interpreter="test",
+            origin_phase="test",
             confidence=1.0,
         ),
     )
@@ -1287,7 +1339,7 @@ def _make_location(file: str, line: int) -> Location:
 
 
 def _make_provenance() -> Provenance:
-    return Provenance(source_layer="L2", interpreter="test", confidence=1.0)
+    return Provenance(source_layer="L2", origin_phase="test", confidence=1.0)
 
 
 def _set_route_gaps(route: object, gaps: tuple[object, ...]) -> None:

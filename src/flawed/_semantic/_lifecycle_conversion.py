@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 _L2_LIFECYCLE_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="provider_lifecycle",
+    origin_phase="provider_lifecycle",
     confidence=0.95,
     supporting_facts=("provider lifecycle descriptor matched L1 structural fact",),
 )

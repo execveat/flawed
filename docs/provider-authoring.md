@@ -82,19 +82,24 @@ imports that library, so providers cost nothing on repos that don't use them.
 
 ## What a provider can declare
 
-Each category is a class-attribute tuple of pattern objects. The common ones:
+Each category is a class-attribute tuple of pattern objects — the full set:
 
 | Attribute | Pattern type(s) | Declares |
 |-----------|-----------------|----------|
-| `checks` | `SecurityCheckPattern`, `ClassAttributeGuardPattern` | auth / CSRF / rate-limit guards (decorators, calls, attributes) |
+| `routes` | `RouteDecorator`, `RouteCallPattern`, `ClassViewPattern`, `ImperativeRoutePattern` | how the framework declares endpoints (decorators, calls, class views, imperative registration) |
+| `router_groups` | `RouterGroupPattern` | route-group constructor patterns (named namespaces: blueprints, routers, ...) |
+| `router_group_mounts` | `RouterGroupMountPattern` | attaching route groups to apps or parent groups |
+| `inputs` | `InputAttributePattern`, `InputContainerPattern`, `InputMethodPattern`, `InputFieldAccessPattern`, `InputParameterPattern`, `ClaimContainerPattern` | how handler code reads request data |
 | `effects` | `EffectCallPattern`, `EffectAttributePattern`, `EffectSubscriptPattern` | state writes, config writes, responses, cache ops |
-| `proxies` | `StateProxyPattern` | request-scoped proxies and what they resolve to |
-| `lifecycle` | `LifecycleRegistrationPattern`, `LifecycleDecoratorPattern` | before/after-request hooks and how they register |
-| `dispatches` | `DispatchPattern` | callbacks invoked by the framework per request |
-| `routes` | `RouteCallPattern`, `ClassViewPattern`, `ImperativeRoutePattern`, `RouterGroupPattern` | how the framework declares endpoints and groups them |
-| `inputs` | `InputAttributePattern`, `InputMethodPattern`, `InputContainerPattern`, `InputParameterPattern` | how handler code reads request data |
-| `sinks` | `TaintSinkPattern` | dangerous operations (injection, traversal, …) |
-| `safe_urls` / `validated_values` / `flow_propagators` | `SafeGeneratedURLPattern`, `ValidatedValueGuardPattern`, `FlowPropagatorPattern` | precision aids: provably-safe URLs, validation guards, value propagation across library calls |
+| `checks` | `SecurityCheckPattern`, `ClassAttributeGuardPattern` | auth / CSRF / rate-limit guards (decorators, calls, class attributes) |
+| `lifecycle` | `LifecycleDecoratorPattern`, `LifecycleRegistrationPattern`, `CheckRegistrationPattern`, `ControlPlaneExemptionPattern`, `MiddlewareClassPattern` | before/after-request hooks, check registrations, middleware classes |
+| `dependencies` | `DependencyPattern` | dependency-injection patterns (FastAPI Depends, Litestar Provide, ...) |
+| `dispatches` | `DispatchPattern` | callbacks the framework invokes per request (call-graph edges L1 misses) |
+| `propagators` | `FlowPropagatorPattern` | data-flow propagation through library calls |
+| `safe_generated_urls` | `SafeGeneratedURLPattern` | provider-generated URL values safe for specific sink kinds |
+| `validation_guards` | `ValidatedValueGuardPattern` | guard calls that validate an existing value for specific sink kinds |
+| `sinks` | `TaintSinkPattern` | dangerous operations (injection, traversal, ...) |
+| `proxies` | `StateProxyPattern` | request-scoped state proxies and what they resolve to (e.g. current_user) |
 
 `_base.py` is the full DSL reference — every pattern type, its fields, and the
 `ArgRef` / `TypeCheckPredicate` helpers for argument- and type-conditioned

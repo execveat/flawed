@@ -283,12 +283,21 @@ class RouterGroupPattern:
             FQN aliases.
         name_arg: Positional index of the group name argument.
         prefix_kwarg: Keyword argument name for the URL prefix.
+        prefix_defaults_to_name: When ``True`` and neither the constructor
+            nor the mount call supplies a non-empty literal prefix, the
+            group's base prefix defaults to ``"/" + <group name>`` —
+            mirroring framework semantics like flask-restx
+            ``path or "/" + name`` (an explicit empty string also falls
+            back). Applied only at a resolved mount site; an unmounted
+            group never asserts the default, so its routes keep their
+            honest pending gap.
         description: Human-readable description.
     """
 
     constructor_fqn: str | tuple[str, ...]
     name_arg: int = 0
     prefix_kwarg: str = "url_prefix"
+    prefix_defaults_to_name: bool = False
     description: str = ""
 
 
@@ -304,7 +313,11 @@ class RouterGroupMountPattern:
 
     The engine scans call edges for method calls matching
     ``mount_method`` on instances of ``app_fqn``, and extracts the URL
-    prefix override from ``prefix_kwarg``.
+    prefix override from ``prefix_kwarg``. When ``app_prefix_kwarg`` is set, the
+    engine also reads that keyword from the PARENT instance's own
+    constructor call and stacks its literal value in front of the mounted
+    group's effective prefix (constructor-level prefix stacking, e.g.
+    flask-restx ``Api(prefix=...)``).
 
     Attributes:
         app_fqn: FQN of the parent class (app or parent group), or
@@ -312,6 +325,10 @@ class RouterGroupMountPattern:
         mount_method: Name of the mount method.
         group_arg: Positional index of the group argument.
         prefix_kwarg: Keyword argument name for URL prefix override.
+        app_prefix_kwarg: Keyword argument on the parent's own constructor whose
+            literal value stacks in front of the mounted group's effective
+            prefix, or ``None`` when the parent constructor carries no such
+            prefix.
         description: Human-readable description.
     """
 
@@ -319,6 +336,7 @@ class RouterGroupMountPattern:
     mount_method: str
     group_arg: int = 0
     prefix_kwarg: str = "url_prefix"
+    app_prefix_kwarg: str | None = None
     description: str = ""
 
 

@@ -76,24 +76,33 @@ _KNOWN_AUTH_CALLEES = frozenset(
 
 _L2_INFERRED_PROVENANCE_CALLGRAPH = Provenance(
     source_layer="L2",
-    interpreter="custom_auth_inference",
+    origin_phase="custom_auth_inference",
     confidence=0.90,
     supporting_facts=("call-graph tracing: decorator inner calls abort/redirect/known-auth",),
 )
 
 _L2_INFERRED_PROVENANCE_NAME = Provenance(
     source_layer="L2",
-    interpreter="custom_auth_inference",
+    origin_phase="custom_auth_inference",
     confidence=0.75,
     supporting_facts=("name heuristic: auth-suggestive name + closure factory structure",),
 )
 
 _L2_INFERRED_PROVENANCE_INBODY = Provenance(
     source_layer="L2",
-    interpreter="inbody_guard_inference",
+    origin_phase="inbody_guard_inference",
     confidence=0.85,
     supporting_facts=(
         "branch condition tests a security principal and the function performs an auth denial",
+    ),
+)
+
+_L2_INFERRED_PROVENANCE_ENTRY_GUARD = Provenance(
+    source_layer="L2",
+    origin_phase="entry_guard_inference",
+    confidence=0.80,
+    supporting_facts=(
+        "function-entry call to an auth-named helper that transitively performs an auth denial",
     ),
 )
 
@@ -214,6 +223,14 @@ def infer_custom_auth_checks(
     # they surface through scope.checks() exactly like decorator-level checks.
     for fqn, inbody_conditions in _infer_inbody_guard_conditions(idx, functions_by_fqn).items():
         conditions_by_function.setdefault(fqn, []).extend(inbody_conditions)
+
+    # Function-entry auth guards (FLAW-315): a handler that CALLS an auth-named
+    # helper which transitively performs a strict auth denial is guarded, even
+    # without a decorator or a principal-testing branch condition (the
+    # first-line ``require_agent_token()`` idiom).  Merged into the same dict so
+    # they surface through scope.checks() like every other check.
+    for fqn, entry_conditions in _infer_entry_guard_conditions(idx, functions_by_fqn).items():
+        conditions_by_function.setdefault(fqn, []).extend(entry_conditions)
 
     return AuthInferenceResult(
         conditions_by_function=conditions_by_function,
@@ -375,6 +392,136 @@ def _make_inbody_condition(
     )
 
 
+# -- Function-entry auth guards (FLAW-315) ------------------------------------
+
+
+def _short_name(fqn: str) -> str:
+    """Last dotted segment of an FQN (``pkg.mod.require_token`` -> ``require_token``)."""
+    return fqn.rsplit(".", 1)[-1]
+
+
+def _edge_strict_auth_denial(edge: CallEdge) -> str | None:
+    """Category of an *unambiguous* auth denial on a single call edge, else ``None``.
+
+    Deliberately STRICTER than :func:`_function_auth_denial` (which treats any
+    ``abort`` code — even 404/500 — as an authn denial for the ambiguous-branch
+    path): here only ``abort(401)``/``abort(403)``, a login redirect, or a
+    ``Forbidden``/``Unauthorized`` call qualifies.  A non-auth ``abort`` code
+    must never credit a route as protected, because over-crediting protection
+    hides a real missing-authz finding — the worst failure class.
+    """
+    if _is_abort_call(edge):
+        code = _abort_code(edge)
+        if code == 403:
+            return "AUTHORIZATION"
+        if code == 401:
+            return "AUTHENTICATION"
+        return None
+    if _is_forbidden_denial(edge):
+        return "AUTHORIZATION"
+    if _is_login_redirect(edge) or _is_unauthorized_denial(edge):
+        return "AUTHENTICATION"
+    return None
+
+
+def _function_strict_auth_denial(idx: CodeIndex, fqn: str, *, max_depth: int = 2) -> str | None:
+    """Whether *fqn* transitively performs a strict auth denial (bounded depth).
+
+    Breadth-first over outgoing call edges up to ``max_depth`` hops so a denial
+    wrapped one call deep (``require_agent_token() -> abort(401)``) is still
+    seen.  ``AUTHORIZATION`` (a 403) wins over ``AUTHENTICATION`` when both are
+    reachable — it is the more specific signal.  Bounded depth + a visited set
+    keep this cheap and cycle-safe.
+    """
+    visited: set[str] = {fqn}
+    frontier: list[str] = [fqn]
+    found_authn = False
+    for _ in range(max_depth):
+        next_frontier: list[str] = []
+        for current in frontier:
+            for edge in idx.call_graph.edges_from(current):
+                category = _edge_strict_auth_denial(edge)
+                if category == "AUTHORIZATION":
+                    return "AUTHORIZATION"
+                if category == "AUTHENTICATION":
+                    found_authn = True
+                callee = edge.callee_fqn
+                if callee is not None and callee not in visited:
+                    visited.add(callee)
+                    next_frontier.append(callee)
+        frontier = next_frontier
+        if not frontier:
+            break
+    return "AUTHENTICATION" if found_authn else None
+
+
+def _infer_entry_guard_conditions(
+    idx: CodeIndex,
+    functions_by_fqn: Mapping[str, Function],
+) -> dict[str, list[ConcreteCondition]]:
+    """Infer function-entry auth guards (FLAW-315).
+
+    A function that CALLS an auth-named helper which transitively performs a
+    strict auth denial is itself guarded — the first-line-helper idiom
+    (``require_agent_token()``) that neither the decorator passes nor the
+    in-body branch-condition pass could see (there is no branch condition to
+    classify).
+
+    DOUBLE-gated for fidelity: the callee's name must be auth-suggestive AND it
+    must transitively reach a strict auth denial.  Both gates err toward
+    UNDER-recognition — a missed guard leaves a (tolerable) false positive,
+    whereas an over-credited guard hides a real missing-authz finding (an
+    intolerable false negative).
+    """
+    out: dict[str, list[ConcreteCondition]] = {}
+    for fqn, function in functions_by_fqn.items():
+        seen: set[tuple[str, int, int]] = set()
+        for edge in idx.call_graph.edges_from(fqn):
+            callee = edge.callee_fqn
+            if callee is None:
+                continue
+            if not _name_is_auth_suggestive(_short_name(callee)):
+                continue
+            category = _function_strict_auth_denial(idx, callee)
+            if category is None:
+                continue
+            key = (callee, edge.location.line, edge.location.column)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.setdefault(fqn, []).append(_make_entry_guard_condition(edge, function, category))
+    return out
+
+
+def _make_entry_guard_condition(
+    edge: CallEdge,
+    function: Function,
+    category: str,
+) -> ConcreteCondition:
+    """Build a categorized ``ConcreteCondition`` for a function-entry auth guard."""
+    from flawed._semantic._scope import ConcreteCodeScope
+
+    empty = ConcreteCodeScope()
+    target = edge.call_expression or _short_name(edge.callee_fqn or "")
+    return ConcreteCondition(
+        expression=f"{target}()",
+        location=location(edge.location),
+        function=function,
+        kind=ConditionKind.CALL_RESULT,
+        provenance=_L2_INFERRED_PROVENANCE_ENTRY_GUARD,
+        category=category,
+        provider_id=None,
+        _true_branch=empty,
+        _false_branch=empty,
+        _guard=GuardClassification(
+            guarded_branch=empty,
+            denied_branch=empty,
+            denial_kind=DenialKind.ABORT,
+            confidence=0.80,
+        ),
+    )
+
+
 # -- Analysis passes ----------------------------------------------------------
 
 
@@ -413,8 +560,11 @@ def _pass1_call_graph(
     empty list when no auth signal is found.
     """
     assert dec.fqn is not None
-    # Find the decorator definition function and its nested wrappers.
-    wrapper_fqns = _decorator_wrapper_fqns(dec.fqn, l1_fns)
+    # Find the decorator definition function and its nested wrappers — the WHOLE
+    # closure subtree (FLAW-315), so a decorator FACTORY whose ``abort`` lives two
+    # levels down (``factory -> deco -> wrapped``) is traced.  Single-level lookup
+    # missed the grandchild wrapper, dropping factory-style permission decorators.
+    wrapper_fqns = _decorator_wrapper_fqns_transitive(dec.fqn, l1_fns)
     if not wrapper_fqns:
         # No nested functions — the decorator itself might be the wrapper.
         # Check calls from the decorator function directly.
@@ -565,8 +715,39 @@ def _decorator_wrapper_fqns(
     decorator_fqn: str,
     l1_fns: dict[str, FunctionRecord],
 ) -> list[str]:
-    """Find nested function FQNs inside a decorator definition."""
+    """Find directly-nested function FQNs inside a decorator definition."""
     return [fn.fqn for fn in l1_fns.values() if fn.parent_function == decorator_fqn]
+
+
+def _decorator_wrapper_fqns_transitive(
+    decorator_fqn: str,
+    l1_fns: dict[str, FunctionRecord],
+) -> list[str]:
+    """All descendant function FQNs nested under a decorator, at any depth.
+
+    A decorator FACTORY nests its real wrapper two levels down
+    (``factory -> deco -> wrapped``) and the guard's ``abort`` lives in the
+    deepest closure, so the direct-child lookup missed it (FLAW-315).  Walking
+    the whole closure subtree lets the call-graph scan see the nested denial —
+    which also upgrades such decorators from a name *guess* (pass 2, 0.75) to a
+    call-graph *proof* (pass 1, 0.90).
+    """
+    children_by_parent: dict[str, list[str]] = {}
+    for fn in l1_fns.values():
+        if fn.parent_function is not None:
+            children_by_parent.setdefault(fn.parent_function, []).append(fn.fqn)
+
+    descendants: list[str] = []
+    seen: set[str] = set()
+    stack: list[str] = list(children_by_parent.get(decorator_fqn, ()))
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        descendants.append(current)
+        stack.extend(children_by_parent.get(current, ()))
+    return descendants
 
 
 def _apply_inference(

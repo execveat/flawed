@@ -31,7 +31,7 @@ def make_location(
 def make_provenance() -> Provenance:
     return Provenance(
         source_layer="L2",
-        interpreter="FlaskRouteInterpreter",
+        origin_phase="FlaskRouteInterpreter",
         confidence=0.95,
     )
 
@@ -39,7 +39,7 @@ def make_provenance() -> Provenance:
 def make_provenance_with_facts() -> Provenance:
     return Provenance(
         source_layer="L2",
-        interpreter="FlaskRouteInterpreter",
+        origin_phase="FlaskRouteInterpreter",
         confidence=0.95,
         supporting_facts=("route_decorator_found",),
     )

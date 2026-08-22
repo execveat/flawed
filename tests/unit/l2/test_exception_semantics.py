@@ -318,7 +318,7 @@ class TestExceptionGuardsDetection:
         guards = scope.exception_guards()
         assert len(guards) >= 1
         assert guards[0].provenance.source_layer == "L2"
-        assert guards[0].provenance.interpreter == "exception_guard_detection"
+        assert guards[0].provenance.origin_phase == "exception_guard_detection"
 
 
 # =====================================================================
@@ -517,5 +517,5 @@ def _make_response_effect_for_handler(cfg):
             end_column=handler_stmt.end_column,
         ),
         expression='jsonify({"error": str(e)})',
-        provenance=Provenance(source_layer="L2", interpreter="test", confidence=1.0),
+        provenance=Provenance(source_layer="L2", origin_phase="test", confidence=1.0),
     )

@@ -20,3 +20,11 @@ class LogoutView(MethodView):
 class ProfileView(MethodView):
     def get(self):
         return jsonify(profile="data")
+
+
+class TopicView(MethodView):
+    def get(self, topic_id):
+        return jsonify(topic=topic_id)
+
+    def post(self, topic_id):
+        return jsonify(status="posted", topic=topic_id)

@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 _L2_SAFE_URL_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="provider_safe_generated_urls",
+    origin_phase="provider_safe_generated_urls",
     confidence=0.95,
     supporting_facts=("provider safe-generated-URL descriptor matched L1 call graph fact",),
 )

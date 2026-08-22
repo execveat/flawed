@@ -19,7 +19,7 @@ Example::
     loc = Location(file="app.py", line=42, column=0)
     prov = Provenance(
         source_layer="L2",
-        interpreter="flask_routes",
+        origin_phase="route_conversion",
         confidence=0.95,
         supporting_facts=("decorator @app.route found",),
     )
@@ -116,7 +116,7 @@ class Provenance:
     """Provenance for domain objects produced by Layer 2 and consumed by Layer 3.
 
     Every domain object that crosses the Layer 2 → Layer 3 boundary
-    carries a ``Provenance`` recording which interpreter produced it,
+    carries a ``Provenance`` recording which pipeline phase produced it,
     with what confidence, and which lower-level facts support the
     conclusion.
 
@@ -126,7 +126,7 @@ class Provenance:
 
         prov = Provenance(
             source_layer="L2",
-            interpreter="flask_routes",
+            origin_phase="route_conversion",
             confidence=0.95,
             supporting_facts=("decorator @app.route found", "handler has request.json read"),
         )
@@ -135,8 +135,9 @@ class Provenance:
     source_layer: str
     """Layer identifier (``"L1"``, ``"L2"``)."""
 
-    interpreter: str
-    """Interpreter or pass name (``"flask_routes"``, ``"sqlalchemy_effects"``)."""
+    origin_phase: str
+    """Pipeline phase / pass that produced the object (``"route_conversion"``,
+    ``"provider_effects"``); same vocabulary as ``AnalysisGap.origin_phase``."""
 
     confidence: float
     """Confidence score in ``[0.0, 1.0]``."""
@@ -145,7 +146,7 @@ class Provenance:
     """Lower-level facts that support this interpretation (empty for L1 facts)."""
 
     def __repr__(self) -> str:
-        return f"Provenance({self.source_layer}/{self.interpreter}, conf={self.confidence:.2f})"
+        return f"Provenance({self.source_layer}/{self.origin_phase}, conf={self.confidence:.2f})"
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +190,7 @@ class AnalysisGap:
     """An analysis limitation automatically propagated through layers.
 
     Produced by Layer 1 (from extraction errors) and Layer 2 (from
-    interpreter failures).  Attached automatically to domain objects
+    provider-engine failures).  Attached automatically to domain objects
     (:class:`~flawed.route.Route`, :class:`~flawed.function.Function`,
     :class:`~flawed.scopes.CodeScope`) and propagated into
     :class:`~flawed.evidence.Finding` objects without rule-author

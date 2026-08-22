@@ -375,7 +375,7 @@ class TestSqlalchemyProviderMatching:
         """
         for fn in sqlalchemy_basic.functions:
             for effect in fn.body.effects():
-                assert effect.provenance.interpreter == "inferred_state_writes", (
+                assert effect.provenance.origin_phase == "inferred_state_writes", (
                     f"Unexpected provider-resolved effect on {fn.name} "
                     f"({effect.expression}) — L1 should not resolve Session methods "
                     "without type inference; only FLAW-281a generic inference may fire"

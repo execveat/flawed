@@ -103,7 +103,7 @@ def test_class_is_frozen() -> None:
         location=Location(file="app/models.py", line=10, column=0),
         provenance=Provenance(
             source_layer="L2",
-            interpreter="class_discovery",
+            origin_phase="class_discovery",
             confidence=1.0,
         ),
     )

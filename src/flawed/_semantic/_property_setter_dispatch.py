@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 _PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="property_setter_dispatch",
+    origin_phase="property_setter_dispatch",
     confidence=0.85,
     supporting_facts=(
         "method assigns to self attribute",

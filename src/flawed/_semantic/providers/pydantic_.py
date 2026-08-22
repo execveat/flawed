@@ -15,6 +15,8 @@ From a security perspective:
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from flawed._semantic.providers._base import (
     CheckKind,
     FlowPropagatorPattern,
@@ -32,6 +34,16 @@ class PydanticProvider(Provider):
         library="pydantic",
         library_fqn="pydantic",
     )
+
+    # Root re-export canonicalization (see FLAW-328). ``BaseModel`` /
+    # ``TypeAdapter`` are the documented package-root imports
+    # (``from pydantic import BaseModel``), so a subclass' base and any
+    # constructor-bound receiver resolve to the root form while the checks below
+    # are declared on the canonical submodule FQNs.
+    fqn_aliases: ClassVar[dict[str, str]] = {
+        "pydantic.BaseModel": "pydantic.main.BaseModel",
+        "pydantic.TypeAdapter": "pydantic.type_adapter.TypeAdapter",
+    }
 
     # =================================================================
     # Security checks: schema validation

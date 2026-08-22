@@ -503,7 +503,7 @@ class TestAccepting:
         loc = Location(file="a.py", line=1, column=0)
         prov = Provenance(
             source_layer="L2",
-            interpreter="test",
+            origin_phase="test",
             confidence=1.0,
             supporting_facts=(),
         )
@@ -517,7 +517,7 @@ class TestAccepting:
             location=loc,
             provenance=Provenance(
                 source_layer="L1",
-                interpreter="ast",
+                origin_phase="ast",
                 confidence=1.0,
             ),
         )

@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 _L2_DISPATCH_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="provider_dispatch",
+    origin_phase="provider_dispatch",
     confidence=0.85,
     supporting_facts=("provider dispatch descriptor matched L1 structural fact",),
 )

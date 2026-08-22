@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 _L2_SINK_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="provider_sinks",
+    origin_phase="provider_sinks",
     confidence=0.95,
     supporting_facts=("provider taint-sink descriptor matched L1 call graph fact",),
 )

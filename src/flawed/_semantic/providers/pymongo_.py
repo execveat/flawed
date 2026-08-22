@@ -13,6 +13,8 @@ are the main classes.  ``pymongo.MongoClient`` handles connections.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from flawed._semantic.providers._base import (
     EffectCallPattern,
     FlowPropagatorPattern,
@@ -30,6 +32,15 @@ class PyMongoProvider(Provider):
         library="pymongo",
         library_fqn="pymongo",
     )
+
+    # Root re-export canonicalization (see FLAW-328). ``MongoClient`` is the
+    # documented package-root import (``from pymongo import MongoClient`` /
+    # ``pymongo.MongoClient(uri)``), so constructor-bound receiver resolution
+    # recovers ``pymongo.MongoClient`` while the descriptor is declared on the
+    # canonical submodule FQN ``pymongo.mongo_client.MongoClient``.
+    fqn_aliases: ClassVar[dict[str, str]] = {
+        "pymongo.MongoClient": "pymongo.mongo_client.MongoClient",
+    }
 
     # =================================================================
     # Effects: Collection CRUD, aggregation, index management

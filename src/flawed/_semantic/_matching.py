@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import ast
 from collections import OrderedDict
-from collections.abc import Hashable, Iterator
+from collections.abc import Hashable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from flawed._index._parsing import parse_analyzed_module
@@ -83,10 +83,10 @@ from flawed._semantic.providers import (
     TaintSinkPattern,
     ValidatedValueGuardPattern,
 )
+from flawed.core import AnalysisGap, GapKind
 
 if TYPE_CHECKING:
     from flawed._index import CodeIndex
-    from flawed.core import AnalysisGap
 
 
 def _provider_descriptor_methods(provider: Provider) -> dict[str, frozenset[str]]:
@@ -155,6 +155,7 @@ class _MatchingCache:
     __slots__ = (
         "_call_edges_by_caller",
         "_class_by_fqn",
+        "_file_by_module_fqn",
         "_function_params",
         "_idx",
         "_module_fqns",
@@ -171,6 +172,7 @@ class _MatchingCache:
         self._value_flow_by_function: dict[str | None, list[ValueFlowEdge]] | None = None
         self._function_params: dict[str, frozenset[str]] | None = None
         self._module_level_vf_by_file: dict[str, list[ValueFlowEdge]] | None = None
+        self._file_by_module_fqn: dict[str, str] | None = None
         self._call_edges_by_caller: dict[str, list[CallEdge]] | None = None
         self._symbol_refs_by_file_line: dict[tuple[str, int], tuple[SymbolRef, ...]] | None = None
         self._class_by_fqn: dict[str, ClassRecord] | None = None
@@ -231,6 +233,15 @@ class _MatchingCache:
                 grouped.setdefault(edge.target_location.file, []).append(edge)
             self._module_level_vf_by_file = grouped
         return self._module_level_vf_by_file
+
+    @property
+    def file_by_module_fqn(self) -> dict[str, str]:
+        """Inverse of :attr:`module_fqns_by_file` — module FQN → defining file."""
+        if self._file_by_module_fqn is None:
+            self._file_by_module_fqn = {
+                module_fqn: file for file, module_fqn in self.module_fqns_by_file.items()
+            }
+        return self._file_by_module_fqn
 
     @property
     def call_edges_by_caller(self) -> dict[str, list[CallEdge]]:
@@ -427,14 +438,141 @@ def _decorator_receiver_typed_fqns(fact: DecoratorFact, idx: CodeIndex) -> tuple
     # the module (value-flow key ``None``) for a module-level def/class, or the
     # factory function for a nested one.  ``function_params`` is keyed by function
     # FQN, so its keys are exactly the set of known function scopes.
-    parent_scope = fact.target_fqn.rpartition(".")[0]
-    containing_fqn = parent_scope if parent_scope in _get_cache(idx).function_params else None
-    class_fqn = _resolve_variable_class(
-        receiver, containing_fqn, fact.location, fact.location.file, idx
+    class_fqn = _resolve_decorator_receiver_type(
+        receiver, _decorator_containing_fqn(fact, idx), fact, idx
     )
     if class_fqn is None:
         return ()
     return (f"{class_fqn}.{attr}",)
+
+
+def _resolve_decorator_receiver_type(
+    receiver: str,
+    containing_fqn: str | None,
+    fact: DecoratorFact,
+    idx: CodeIndex,
+) -> str | None:
+    """Type a decorator receiver: enrichment oracle first, source facts after.
+
+    Mirrors ``_resolve_call_receiver_type`` (FLAW-411): the oracle can type
+    receivers no source-level fact reaches (annotated factory parameters,
+    re-exported instances); disagreeing concrete facts stay unresolved, and
+    when the oracle has no concrete answer the source-level path
+    (``_resolve_variable_class``, including its import-following fallback)
+    decides.
+    """
+    if idx.type_enrichment is not None:
+        facts = idx.type_enrichment.types_for_expression(
+            receiver,
+            fact.location.file,
+            containing_function_fqn=containing_fqn,
+        )
+        concrete = tuple(f for f in facts if f.is_concrete)
+        if concrete:
+            if _concrete_facts_disagree(concrete):
+                return None
+            return concrete[0].declared_type
+    return _resolve_variable_class(
+        receiver, containing_fqn, fact.location, fact.location.file, idx
+    )
+
+
+def _decorator_containing_fqn(fact: DecoratorFact, idx: CodeIndex) -> str | None:
+    """Scope enclosing the decorated entity: the factory function FQN, or
+    ``None`` for module scope (value-flow key convention)."""
+    parent_scope = fact.target_fqn.rpartition(".")[0]
+    return parent_scope if parent_scope in _get_cache(idx).function_params else None
+
+
+def _is_string_literal(expression: str) -> bool:
+    """Whether a Layer 1 argument source expression is a plain string literal."""
+    try:
+        node = ast.parse(expression.strip(), mode="eval")
+    except SyntaxError:
+        return False
+    return isinstance(node.body, ast.Constant) and isinstance(node.body.value, str)
+
+
+_ROUTE_GAP_ORIGIN = "route_decorator_matching"
+_ROUTE_GAP_MAX_SITES = 5
+
+
+def unresolved_route_decorator_gaps(
+    idx: CodeIndex,
+    matches: Sequence[ProviderMatch],
+    active_providers: Sequence[Provider],
+) -> tuple[AnalysisGap, ...]:
+    """Honest gaps for route-shaped decorators no analysis could type (FLAW-409).
+
+    A ``@<name>.route("<literal>")`` decorator whose receiver the enrichment
+    oracle, the LEGB walk (FLAW-411), and the alias layer all fail to type
+    produces no route — and previously left no trace at all: the charter-worst
+    silent miss.  This residual scan runs after matching and converts that
+    class into visible ``SYMBOL_UNRESOLVED`` gaps.
+
+    Deliberately narrow triggers (FLAW-409 scope — never a blanket
+    "gap on every unresolved receiver", which would flood noise):
+
+    - only single-identifier receivers with an exact ``.route`` attribute and
+      a string-literal rule (first positional argument or ``rule=`` kwarg);
+    - only facts NO provider matched in any phase — an alias-layer or typed
+      match subtracts, so a modelled decorator is never double-reported;
+    - only when at least one active provider declares a ``RouteDecorator``
+      (in a repo with no route-capable framework, ``.route`` is not evidence
+      of a web route);
+    - one gap per ``(receiver, file)``, not per decorator site: the actionable
+      unit is the receiver binding, and per-site gaps would recreate the
+      burying noise FLAW-410 documents.  Site lines ride in ``source_error``
+      (capped at ``_ROUTE_GAP_MAX_SITES``).
+
+    Gap only — this function never fabricates a route or URL.
+    """
+    if not any(
+        isinstance(descriptor, RouteDecorator)
+        for provider in active_providers
+        for descriptor in _phase_descriptors(provider, ProviderPhase.ROUTES)
+    ):
+        return ()
+    matched: set[tuple[str, str, int]] = {
+        (m.source_fact.name, m.source_fact.location.file, m.source_fact.location.line)
+        for m in matches
+        if isinstance(m.source_fact, DecoratorFact)
+    }
+    sites: dict[tuple[str, str], list[int]] = {}
+    for fact in idx.decorators:
+        receiver, sep, attr = fact.name.partition(".")
+        if not sep or attr != "route" or not receiver.isidentifier():
+            continue
+        rule = fact.args[0] if fact.args else dict(fact.kwargs).get("rule")
+        if rule is None or not _is_string_literal(rule):
+            continue
+        if (fact.name, fact.location.file, fact.location.line) in matched:
+            continue
+        containing_fqn = _decorator_containing_fqn(fact, idx)
+        if _resolve_decorator_receiver_type(receiver, containing_fqn, fact, idx) is not None:
+            continue
+        sites.setdefault((receiver, fact.location.file), []).append(fact.location.line)
+    gaps: list[AnalysisGap] = []
+    for (receiver, file), lines in sorted(sites.items()):
+        shown = ", ".join(f"line {n}" for n in sorted(lines)[:_ROUTE_GAP_MAX_SITES])
+        if len(lines) > _ROUTE_GAP_MAX_SITES:
+            shown += ", ..."
+        gaps.append(
+            AnalysisGap(
+                kind=GapKind.SYMBOL_UNRESOLVED,
+                message=(
+                    f"Cannot type receiver '{receiver}' of {len(lines)} route-shaped "
+                    f"decorator(s) in {file}; matching routes may be missing"
+                ),
+                affected_file=file,
+                source_error=(
+                    f"{_ROUTE_GAP_ORIGIN}: receiver untypeable after oracle and "
+                    f"LEGB resolution; {shown}"
+                ),
+                origin_phase="provider_matching",
+            )
+        )
+    return tuple(gaps)
 
 
 def _match_phase(
@@ -1377,13 +1515,89 @@ def _resolve_variable_class(
     """
     edge = _latest_assignment_to_name(variable_name, containing_function_fqn, before, idx)
     if edge is None:
-        return None
+        # No constructor binding in the receiver's own scope: the name may be
+        # module-level while read from function scope, or imported.  Walk the
+        # remaining LEGB rungs (FLAW-411) — strictly additive.
+        return _resolve_nonlocal_variable_class(
+            variable_name, containing_function_fqn, before, file, idx
+        )
     class_name = _extract_constructor_class_name(edge.source_expr)
     if class_name is None:
         return None
     self_attribute = _self_attribute_name(class_name)
     if self_attribute is not None:
         return _resolve_self_attribute_class(self_attribute, containing_function_fqn, idx)
+    resolved = idx.symbols.resolve(class_name, file)
+    return resolved or class_name
+
+
+def _resolve_nonlocal_variable_class(
+    variable_name: str,
+    containing_function_fqn: str | None,
+    before: SourceSpan,
+    file: str,
+    idx: CodeIndex,
+) -> str | None:
+    """Resolve a receiver with no scope-local constructor via its defining scope.
+
+    Walks the LEGB rungs the scope-local lookup cannot see (FLAW-411):
+
+    1. **Same-file module scope**, when the failed lookup was function-scoped —
+       a module-level ``form = LoginForm()`` read inside a handler is bound by
+       call time regardless of line order, so no ``before`` filter applies.
+       (The symbol index carries no FQN for same-file definitions, so this rung
+       cannot be served by ``symbols.resolve``.)
+    2. **The imported name's defining module**: resolve the name through the
+       symbol index (``from pkg.defs import form``), then type it from the
+       defining module's own module-scope value flow.
+
+    Both rungs use the file-keyed module-level view, never the file-blind
+    module-scope pool (FLAW-413).  Strictly FN-reducing guardrails: a name
+    shadowed in the enclosing function stays unresolved (the local binding wins
+    at runtime); a rung types the receiver only when the module's value flow
+    yields exactly ONE constructor class for the name — re-assignment from a
+    different constructor, or any non-constructor binding, means we cannot know
+    the type and must not fabricate one.
+    """
+    if containing_function_fqn is None:
+        # Module-scope use: the original lookup already searched module scope;
+        # only the import rung below can add information.
+        pass
+    elif _is_local_shadowed_name_before(variable_name, containing_function_fqn, before, idx):
+        return None
+    else:
+        module_local = _unambiguous_module_ctor_class(variable_name, file, idx)
+        if module_local is not None:
+            return module_local
+    defining_fqn = idx.symbols.resolve(variable_name, file)
+    if defining_fqn is None:
+        return None
+    module_fqn, sep, defined_name = defining_fqn.rpartition(".")
+    if not sep or not defined_name:
+        return None
+    defining_file = _get_cache(idx).file_by_module_fqn.get(module_fqn)
+    if defining_file is None:
+        return None
+    return _unambiguous_module_ctor_class(defined_name, defining_file, idx)
+
+
+def _unambiguous_module_ctor_class(name: str, file: str, idx: CodeIndex) -> str | None:
+    """The single constructor class module-level-ASSIGNed to *name* in *file*.
+
+    Returns ``None`` unless every module-level ASSIGN edge targeting *name* in
+    *file* extracts to one and the same constructor class (the FLAW-411
+    never-fabricate guardrail).
+    """
+    class_names = {
+        _extract_constructor_class_name(edge.source_expr)
+        for edge in _module_level_vf_for_file(idx, file)
+        if edge.kind is FlowKind.ASSIGN and edge.target_expr == name
+    }
+    if len(class_names) != 1:
+        return None
+    (class_name,) = class_names
+    if class_name is None:
+        return None
     resolved = idx.symbols.resolve(class_name, file)
     return resolved or class_name
 

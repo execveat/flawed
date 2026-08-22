@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 _PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="type_checker_disagreement",
+    origin_phase="type_checker_disagreement",
     confidence=0.85,
     supporting_facts=("multiple concrete type-enrichment facts disagreed",),
 )

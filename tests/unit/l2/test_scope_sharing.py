@@ -24,7 +24,7 @@ def _loc(file: str = "test.py", line: int = 1) -> Location:
 
 
 def _prov() -> Provenance:
-    return Provenance(source_layer="L2", interpreter="test", confidence=1.0)
+    return Provenance(source_layer="L2", origin_phase="test", confidence=1.0)
 
 
 def _function(

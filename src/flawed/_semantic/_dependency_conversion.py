@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 _L2_DEPENDENCY_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="provider_dependencies",
+    origin_phase="provider_dependencies",
     confidence=0.9,
     supporting_facts=("provider dependency descriptor matched L1 structural fact",),
 )

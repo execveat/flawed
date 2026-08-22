@@ -31,6 +31,8 @@ from flawed._semantic.providers._base import (
     ProviderMeta,
     RouteCallPattern,
     RouteDecorator,
+    RouterGroupMountPattern,
+    RouterGroupPattern,
     SecurityCheckPattern,
 )
 
@@ -94,6 +96,44 @@ class FlaskRestxProvider(Provider):
                 "head": "HEAD",
                 "options": "OPTIONS",
             },
+        ),
+    )
+
+    # =================================================================
+    # EP-1b: Router group namespacing (Namespace + Api.add_namespace)
+    # =================================================================
+
+    # A ``Namespace("things", path="/things")`` is a route group whose prefix is
+    # the ``path`` kwarg; ``api.add_namespace(ns, path="/v1")`` mounts it and, in
+    # real flask-restx, OVERRIDES the namespace's own path (routes land at ``/v1``,
+    # not ``/v1/things``). The ``Api(prefix=)`` constructor prefix then STACKS in
+    # front of whichever mount path won (``/api/v1/...`` — verified against a live
+    # ``app.url_map``, flask-restx 1.3.2), declared via ``app_prefix_kwarg`` on
+    # the mount pattern below. A no-``path`` Namespace defaults its prefix to
+    # ``/<name>`` in flask-restx (``path or "/" + name`` — an explicit empty
+    # string ALSO falls back); ``prefix_defaults_to_name=True`` models that at
+    # resolved mount sites only (FLAW-406), so an unmounted namespace still
+    # keeps its honest ``namespace_prefix_pending`` gap rather than an
+    # unverified URL.
+    # Direct ``@api.route`` routes do not yet compose the Api prefix (rare form; the
+    # namespace path is the dominant idiom).
+    router_groups = (
+        RouterGroupPattern(
+            constructor_fqn=("flask_restx.namespace.Namespace", "flask_restx.Namespace"),
+            name_arg=0,
+            prefix_kwarg="path",
+            prefix_defaults_to_name=True,
+            description="Flask-RESTX Namespace route group (path= prefix)",
+        ),
+    )
+    router_group_mounts = (
+        RouterGroupMountPattern(
+            app_fqn=("flask_restx.api.Api", "flask_restx.Api"),
+            mount_method="add_namespace",
+            group_arg=0,
+            prefix_kwarg="path",
+            app_prefix_kwarg="prefix",
+            description="Flask-RESTX Api.add_namespace() mount (path= override; prefix stacks)",
         ),
     )
 

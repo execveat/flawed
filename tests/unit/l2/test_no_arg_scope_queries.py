@@ -13,7 +13,7 @@ from flawed.function import Function, FunctionKind
 from flawed.inputs import AccessPattern, Cardinality, Form, InputRead, Json, Query
 
 _LOC = Location(file="app.py", line=1, column=0)
-_PROV = Provenance(source_layer="L2", interpreter="test", confidence=1.0)
+_PROV = Provenance(source_layer="L2", origin_phase="test", confidence=1.0)
 _FN = Function(
     fqn="app.handler",
     name="handler",

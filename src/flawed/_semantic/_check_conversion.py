@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 _L2_CHECK_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="provider_checks",
+    origin_phase="provider_checks",
     confidence=0.95,
     supporting_facts=("provider security-check descriptor matched L1 structural fact",),
 )

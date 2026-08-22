@@ -65,7 +65,7 @@ _URL_PART_RE = re.compile(r"\b(?:netloc|scheme|hostname)\b")
 
 _STRUCTURAL_GUARD_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="structural_url_guards",
+    origin_phase="structural_url_guards",
     confidence=0.85,
     supporting_facts=(
         "function body parses arg 0 as a URL and gates its boolean verdict on a "

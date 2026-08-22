@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 _L2_VALIDATED_VALUE_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="provider_validation_guards",
+    origin_phase="provider_validation_guards",
     confidence=0.9,
     supporting_facts=("provider validation-guard descriptor matched L1 call graph fact",),
 )

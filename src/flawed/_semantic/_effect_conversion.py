@@ -61,13 +61,13 @@ if TYPE_CHECKING:
 
 _L2_EFFECT_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="provider_effects",
+    origin_phase="provider_effects",
     confidence=0.95,
     supporting_facts=("provider effect descriptor matched L1 structural fact",),
 )
 _SERVER_STATE_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="server_state_effects",
+    origin_phase="server_state_effects",
     confidence=0.9,
     supporting_facts=("function mutates a module-level state container",),
 )
@@ -80,7 +80,7 @@ _ALIAS_FLOW_KINDS = frozenset({FlowKind.ASSIGN, FlowKind.ALIAS, FlowKind.CHAIN})
 # is not over-trusted by flow reasoning.
 _INFERRED_STATE_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="inferred_state_writes",
+    origin_phase="inferred_state_writes",
     confidence=0.5,
     supporting_facts=("call to a verb-named mutating method with no provider-declared effect",),
 )
@@ -297,7 +297,7 @@ def convert_inferred_state_writes(
 # receiver matches the canonical principal set.
 _PRINCIPAL_ATTR_WRITE_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="principal_attr_writes",
+    origin_phase="principal_attr_writes",
     confidence=0.9,
     supporting_facts=("attribute write whose receiver is a request-principal proxy",),
 )

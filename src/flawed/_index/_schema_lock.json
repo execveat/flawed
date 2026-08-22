@@ -2,5 +2,5 @@
   "_comment": "FLAW-344 L1 schema lock. Do NOT hand-edit. Regenerate with `python -m tools.update_schema_lock` after a deliberate _index change. The quality gate (tools.check_l1_schema) fails when _index source changes without re-locking, preserving the anti-silent-FN guarantee that the old extraction_code_signature byte-hash provided at runtime.",
   "l1_schema_version": "1",
   "record_schema_fingerprint": "913f0190fc3be738",
-  "extraction_code_signature": "6d83de05f6510d1626b363592381237a98b60373ae5d559d1d0fcfaf4fd63261"
+  "extraction_code_signature": "212e504cc840ab5e768e7c3bea98d54f5951fcfb6bd186e4f7089da78210e23c"
 }

@@ -32,7 +32,7 @@ def _make_handler(
         parent_class=None,
         parent_function=None,
         location=Location(file=file, line=line, column=0),
-        provenance=Provenance(source_layer="L2", interpreter="test", confidence=1.0),
+        provenance=Provenance(source_layer="L2", origin_phase="test", confidence=1.0),
     )
 
 
@@ -52,7 +52,7 @@ def _make_enriched_route(
         handler=h,
         group=None,
         location=Location(file=file, line=line, column=0),
-        provenance=Provenance(source_layer="L2", interpreter="test", confidence=1.0),
+        provenance=Provenance(source_layer="L2", origin_phase="test", confidence=1.0),
     )
 
 
@@ -64,7 +64,7 @@ def _make_input_read(handler: Function) -> InputRead:
         function=handler,
         location=handler.location,
         expression='request.args.get("id")',
-        provenance=Provenance(source_layer="L2", interpreter="test", confidence=1.0),
+        provenance=Provenance(source_layer="L2", origin_phase="test", confidence=1.0),
     )
 
 
@@ -74,7 +74,7 @@ def _make_effect(handler: Function) -> Effect:
         function=handler,
         location=handler.location,
         expression='session["user"] = value',
-        provenance=Provenance(source_layer="L2", interpreter="test", confidence=1.0),
+        provenance=Provenance(source_layer="L2", origin_phase="test", confidence=1.0),
     )
 
 

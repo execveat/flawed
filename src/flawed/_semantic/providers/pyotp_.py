@@ -21,6 +21,8 @@ FQNs verified against pyotp 2.9.0:
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from flawed._semantic.providers._base import (
     CheckKind,
     FlowPropagatorPattern,
@@ -38,6 +40,17 @@ class PyOTPProvider(Provider):
         library="pyotp",
         library_fqn="pyotp",
     )
+
+    # Root re-export canonicalization (see FLAW-328). Real code constructs the
+    # OTP objects from the package root (``pyotp.TOTP(secret)`` /
+    # ``from pyotp import TOTP``), so constructor-bound receiver resolution
+    # recovers ``pyotp.TOTP`` while the checks below are declared on the
+    # canonical submodule FQN ``pyotp.totp.TOTP``. Without these aliases
+    # ``t.verify(...)`` is never seen as a TWO_FACTOR_VERIFY check.
+    fqn_aliases: ClassVar[dict[str, str]] = {
+        "pyotp.TOTP": "pyotp.totp.TOTP",
+        "pyotp.HOTP": "pyotp.hotp.HOTP",
+    }
 
     # =================================================================
     # Security checks: OTP verification

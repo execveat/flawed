@@ -54,7 +54,7 @@ TEST_PROVENANCE = ExtractionProvenance(producer="test", producer_version="0.0.0"
 TEST_ROOT = Path("/tmp/test-repo")
 TEST_FILE = "app.py"
 
-L2_PROVENANCE = Provenance(source_layer="L2", interpreter="test", confidence=1.0)
+L2_PROVENANCE = Provenance(source_layer="L2", origin_phase="test", confidence=1.0)
 
 
 # -- L1 factories: structural records ----------------------------------------

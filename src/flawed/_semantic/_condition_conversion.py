@@ -38,7 +38,7 @@ _DEFINITION_FLOW_KINDS = frozenset(
 
 _L2_STRUCTURAL_CONDITION_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="structural_conditions",
+    origin_phase="structural_conditions",
     confidence=0.9,
     supporting_facts=("L1 control-flow graph branch condition",),
 )
@@ -174,7 +174,7 @@ def _condition_for_block(
 
 _L2_VALUE_PREDICATE_PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="value_predicates",
+    origin_phase="value_predicates",
     confidence=0.9,
     supporting_facts=("L1 control-flow graph value predicate",),
 )

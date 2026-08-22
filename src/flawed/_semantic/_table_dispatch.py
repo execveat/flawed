@@ -49,7 +49,7 @@ _BINDING_KINDS = frozenset({FlowKind.ASSIGN, FlowKind.ANNOTATED_ASSIGN})
 
 _PROVENANCE = Provenance(
     source_layer="L2",
-    interpreter="literal_table_dispatch",
+    origin_phase="literal_table_dispatch",
     confidence=0.85,
     supporting_facts=(
         "call dispatches through table[key](...)",

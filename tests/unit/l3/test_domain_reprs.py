@@ -36,7 +36,7 @@ from flawed.route import HttpMethod, Route
 _LOC = Location(file="app/auth.py", line=42, column=4)
 _PROV = Provenance(
     source_layer="L2",
-    interpreter="flask_routes",
+    origin_phase="flask_routes",
     confidence=0.95,
     supporting_facts=("decorator @app.route found", "handler reads request.json"),
 )

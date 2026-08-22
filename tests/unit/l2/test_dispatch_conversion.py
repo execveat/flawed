@@ -493,7 +493,7 @@ def _function(fqn: str) -> EnrichedFunction:
         parent_class=None,
         parent_function=None,
         location=Location(file="app.py", line=1, column=0, end_line=5, end_column=0),
-        provenance=Provenance(source_layer="L2", interpreter="test", confidence=1.0),
+        provenance=Provenance(source_layer="L2", origin_phase="test", confidence=1.0),
     )
     object.__setattr__(fn, "_decorators", ConcreteDecoratorCollection(()))
     object.__setattr__(fn, "_gaps", ())
