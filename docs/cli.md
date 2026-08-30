@@ -1,6 +1,12 @@
 # CLI
 
-How to run flawed and read its output.
+How to run flawed and read its output — and, past a one-off scan, the surface
+for *iterating*. flawed is built for a tight authoring loop: write a rule, run
+it, inspect the reconstructed model and the findings, see why something did (or
+did not) match, adjust, and re-run — all through one consistent set of verbs.
+`scan` runs the pipeline; `routes` and `explore` inspect what it produced;
+`shell` opens the live model to author and re-run rules against it without ever
+leaving the prompt.
 
 ## Running a scan
 
@@ -28,6 +34,10 @@ Findings print to **stdout**; progress and the run summary go to **stderr**, so
 | `2` | usage / configuration error |
 | `3` | internal / analysis error |
 | `124` | a layer or the overall scan timed out |
+
+On scan failure with `--json` or `--sarif`, stdout still carries a parseable
+`flawed/error/v1` JSON document (never an empty redirect artifact); stderr
+messages and exit codes are unchanged (`3` internal, `124` timeout).
 
 `--fail-on` governs exit `1` independently of what is displayed:
 
@@ -90,12 +100,94 @@ flawed explore out.json                     # REPL / one-shot summary over findi
 flawed explore out.json --group-by rule     # counts by rule | severity | file
 flawed explore out.json --rule <rule-id>    # list one rule's findings
 flawed explore out.json --diff baseline.json # added / removed vs a baseline
+flawed explore out.json --min-severity high # filter by severity ladder (also --severity X)
+flawed explore out.json --path api/ -C 3    # filter by path + show 3 source-context lines
 flawed explain <rule-id>                     # what a rule detects and why
 ```
 
+Triage filters compose: `--severity` / `--min-severity` (over the severity ladder),
+`--path` (substring match), and `-C/--context N` (render N source lines around each
+finding, resolved against `--source-root`, default `.`). Any filter or non-zero
+context switches from the summary to a per-finding listing. The same filters exist on
+the Python `FindingCollection` (`.by_severity`/`.min_severity`/`.in_file`/`.in_dir`).
+
 `flawed explore` opens a Python REPL with the findings preloaded as `findings`
-when run on a TTY, and prints a summary otherwise. The programmatic equivalent is
-`load_findings()` — see [Python API](python-api.md#exploring-findings).
+when run on a TTY, and prints a summary otherwise. The REPL also binds `show(f)` —
+the same source-context listing the `flawed shell` prompt offers, resolved against
+`--source-root` — so `show(findings.min_severity('high'))` triages inline without a
+per-finding `.source()` call. The programmatic equivalent is `load_findings()` —
+see [Python API](python-api.md#exploring-findings).
+
+## Inspecting the route model
+
+`flawed explore` reads back *findings*; `flawed routes` reads back the *model* —
+the expanded set of HTTP routes the engine reconstructed. It is how you see the
+route inventory directly, and how you measure recall:
+
+```bash
+flawed routes TARGET                        # aligned table: methods, URL, handler, gaps
+flawed routes TARGET --json > routes.json   # machine-readable route model
+flawed scan TARGET && flawed routes TARGET  # warm: reuses the scan's cache
+```
+
+Every reconstructed route is listed, sorted by URL. A route the model could only
+partially resolve is shown **with** its analysis gaps (e.g. an unresolved
+namespace prefix) rather than hidden — so the listing is a faithful measure of
+true route recall (detected URLs / actual URLs), the fidelity frontier the engine
+is most explicit about. The `--json` payload carries one object per route
+(`methods`, `url_rule`, `endpoint`, `handler`, `group`, `location`) with its
+`gaps` array, so recall and gap coverage are scriptable. `flawed routes` reads
+through the same warm read-only view as `flawed shell`: on a repo a prior
+`flawed scan` touched it loads the cached model instead of re-scanning.
+
+## Authoring rules interactively
+
+### Scaffold a starter rule
+
+```bash
+flawed new-rule my-rule-id --dir ./rules   # writes rules/my_rule_id.py
+```
+
+The generated file is a commented, ready-to-run rule module: it loads via
+`--rules-dir` with no edits and flags mutating HTTP routes so a first scan
+produces visible output. Edit the `detect` body, then re-run.
+
+`flawed new-rule` refuses to overwrite an existing file — pick a different rule
+id or `--dir` if the target path is already taken.
+
+### Interactive shell
+
+`flawed explore` reads back a *finished* scan; `flawed shell` opens the *live*
+model so you can author and iterate on rules against it:
+
+```bash
+flawed shell TARGET                     # open TARGET's model in an IPython REPL
+flawed shell TARGET --rules-dir ./rules # load your own rule modules (replaces built-ins)
+flawed shell TARGET --no-run            # reach the prompt first, then call run()
+flawed shell TARGET --smoke             # load only the fast built-in rule subset
+```
+
+The session binds the whole author→run→inspect→tweak loop on one prompt:
+
+| Name | What it is |
+|------|------------|
+| `repo` | the live model — `repo.routes`, `repo.functions`, `repo.routes.with_path('/login')` |
+| `findings` | the rules' results as a `FindingCollection` (the same type `explore` binds) — `.by_rule(id)`, `.min_severity('high')`, `[0].detail()` |
+| `rules` | the loaded detectors — `[r.rule_id for r in rules]` |
+| `run()` | re-run all loaded rules against `repo`, returning a fresh `FindingCollection` |
+| `%rerun` | reload edited rule files and re-run **only the changed** detectors, refreshing `findings` in place — the tight edit→rerun pivot (prints a `before → after` delta; needs IPython) |
+| `show(f)` | print a source-context listing over a collection — `show(findings.min_severity('high').in_dir('api/'))` — the same renderer as `explore --context`, resolved against the scanned repo |
+| `flawed.*`, `inputs`, `effects`, `checks`, `route`, `Severity` | the rule-authoring API, pre-imported |
+
+A repo a prior `flawed scan` touched opens from its on-disk cache in roughly
+CLI-warm time (the model, L1 + L2, is loaded rather than rebuilt). The loop is:
+edit a rule file, then `%rerun` — it reloads only the files whose bytes changed
+and re-runs just those detectors, so a single-rule edit stays proportional to
+that one rule even as a pack grows, and a rule that fails to import mid-edit is
+reported (not fatal), keeping the session alive. `run()` re-runs everything.
+IPython powers the prompt (tab-completion, highlighting, `%rerun`) — install it
+with the `flawed[shell]` extra; without it the session degrades to the stdlib
+REPL (no `%rerun`, so iterate with `findings = run()`).
 
 ## Incremental and CI scanning
 

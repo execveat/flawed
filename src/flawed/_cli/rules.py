@@ -15,6 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from flawed._cli._observability import DeadlineExceededError
 from flawed._config.paths import iter_python_source_files, resolve_paths
 from flawed.evidence import Finding
 from flawed.severity import DEFAULT_SEVERITY, Severity
@@ -99,6 +100,11 @@ class RuleProfile:
     #: Real BFS traversals (``FunctionFlowIndex.bfs_path``) this rule triggered
     #: (FLAW-194) — the dominant flow cost. ``bfs_count <= flow_query_count``.
     bfs_count: int = 0
+    #: True when the rule hit its wall-clock budget instead of completing (FLAW-379).
+    #: A timed-out rule contributes no findings; ``wall_ms`` is the budget it burned
+    #: (a fresh timeout) or ``0`` (skipped this run via the persisted timeout marker),
+    #: so ``--profile`` shows the budget-burner instead of dropping it silently.
+    timed_out: bool = False
 
 
 def flow_query_stats_of(repo: object) -> tuple[int, int]:
@@ -201,10 +207,11 @@ def load_configured_detectors(
 ) -> tuple[RuleDetector, ...]:
     """Import rule modules and return detector functions allowed by config filters."""
     detectors: list[RuleDetector] = []
+    search_dirs = _user_rule_search_dirs(config)
     for rule_file in rule_files:
         if not _rule_file_might_match(rule_file.name, config):
             continue
-        module = _load_rule_module(rule_file.path)
+        module = _load_rule_module(rule_file.path, search_dirs)
         detectors.extend(
             detector
             for detector in _module_detectors(module, rule_file.path)
@@ -223,9 +230,10 @@ def summarize_rules(config: ResolvedConfig) -> tuple[RuleSummary, ...]:
     """
     summaries: list[RuleSummary] = []
     seen: set[str] = set()
+    search_dirs = _user_rule_search_dirs(config)
     for entry in discover_rule_files(config):
         try:
-            module = _load_rule_module(entry.path)
+            module = _load_rule_module(entry.path, search_dirs)
         except RuleExecutionError:
             continue
         for detector in _module_detectors(module, entry.path):
@@ -315,9 +323,10 @@ def explain_rule(config: ResolvedConfig, rule_id: str) -> RuleLookup:
     target = _normalize_rule_sep(rule_id)
     known: list[str] = []
     found: tuple[RuleDetector, ModuleType] | None = None
+    search_dirs = _user_rule_search_dirs(config)
     for entry in discover_rule_files(config):
         try:
-            module = _load_rule_module(entry.path)
+            module = _load_rule_module(entry.path, search_dirs)
         except RuleExecutionError:
             continue
         for detector in _module_detectors(module, entry.path):
@@ -395,6 +404,11 @@ def iter_detector_findings(repo: RepoView, detector: RuleDetector) -> Iterator[R
     """Yield validated findings from one detector without materializing them."""
     try:
         detected = detector.function(repo)
+    except DeadlineExceededError:
+        # A wall-clock deadline (rule/layer/overall) is not a rule *error*: let it
+        # propagate so the pipeline's timeout arm attributes it and marks the scan
+        # incomplete. Identity-erasing it here is the FLAW-379 fail-open bug.
+        raise
     except Exception as exc:
         raise RuleExecutionError(f"{detector.rule_id}: detect() failed: {exc}") from exc
 
@@ -410,6 +424,12 @@ def iter_detector_findings(repo: RepoView, detector: RuleDetector) -> Iterator[R
             item = next(iterator)
         except StopIteration:
             return
+        except DeadlineExceededError:
+            # SIGALRM fires the deadline *inside* the detector's iterator, so it
+            # surfaces here on the most common path. Re-raise so the pipeline sees
+            # RuleTimeoutError (not a re-wrapped generic error) — the crux of the
+            # FLAW-379 warm-collapse fix.
+            raise
         except Exception as exc:
             raise RuleExecutionError(
                 f"{detector.rule_id}: detect() iteration failed: {exc}"
@@ -463,7 +483,7 @@ def _rule_search_dirs(config: ResolvedConfig) -> tuple[Path, ...]:
     return tuple(search_dirs)
 
 
-def _load_rule_module(path: Path) -> ModuleType:
+def _load_rule_module(path: Path, rule_search_dirs: tuple[Path, ...] = ()) -> ModuleType:
     module_name = _module_name(path)
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
@@ -473,9 +493,47 @@ def _load_rule_module(path: Path) -> ModuleType:
     sys.modules[module_name] = module
     try:
         spec.loader.exec_module(module)
+    except ModuleNotFoundError as exc:
+        raise RuleExecutionError(_unresolved_helper_message(path, exc, rule_search_dirs)) from exc
     except Exception as exc:
         raise RuleExecutionError(f"{path}: import failed: {exc}") from exc
     return module
+
+
+def _unresolved_helper_message(
+    path: Path, exc: ModuleNotFoundError, rule_search_dirs: tuple[Path, ...]
+) -> str:
+    """Actionable message for a rule whose import didn't resolve.
+
+    The common cause is a ``--rules-dir`` root mismatch: a shared helper package
+    (e.g. ``_lib`` / ``_shared``) is importable only when it sits *directly*
+    under a directory passed as ``--rules-dir`` — that root is placed on
+    ``sys.path`` and rules may be nested in subdirectories below it. Pointing
+    ``--rules-dir`` at a *subdirectory* of the pack, or at a sibling of the
+    helper, leaves the helper off ``sys.path`` and the import fails here. A bare
+    ``No module named 'X'`` gave no hint of that layout rule; this does.
+    """
+    missing = exc.name or "the imported module"
+    roots = ", ".join(str(d) for d in rule_search_dirs) if rule_search_dirs else "(none)"
+    return (
+        f"{path}: import failed: No module named '{missing}'. "
+        f"'{missing}' resolves only when it is a package/module directly under a "
+        f"--rules-dir root (that root is on sys.path; rules may be nested below it). "
+        f"Current rule root(s): {roots}. "
+        f"If '{missing}' is a shared helper living in a parent directory, point "
+        f"--rules-dir at THAT directory, not a subdirectory of it. "
+        f"If it is a third-party package, install it into the environment."
+    )
+
+
+def _user_rule_search_dirs(config: ResolvedConfig) -> tuple[Path, ...]:
+    """The non-builtin ``--rules-dir`` roots — each placed on ``sys.path``.
+
+    Used to make an unresolved-import error actionable by naming the roots a
+    helper package would have to sit directly under.
+    """
+    builtin_dirs = {_builtin_rules_dir().resolve(), _smoke_rules_dir().resolve()}
+    return tuple(d for d in _rule_search_dirs(config) if d.resolve() not in builtin_dirs)
 
 
 def _module_detectors(module: ModuleType, path: Path) -> tuple[RuleDetector, ...]:

@@ -129,6 +129,10 @@ class DomainCollection(Protocol[T_co]):
         Integer indexing returns the element; slicing returns a new collection
         of the same type.  Prefer this over ``list(coll)[0]``, which renders
         the whole collection.
+
+        Indexing an empty collection raises :class:`IndexError` with a message
+        naming the matched-0 condition — probe with :meth:`first` (``None``-safe)
+        or ``len()`` before indexing.
         """
         locals()
         raise RuntimeError("Rule API surface requires Semantic Layer context")

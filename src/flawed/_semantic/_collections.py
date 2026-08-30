@@ -101,11 +101,25 @@ class _CollectionOps(Generic[_T]):
 
         Returning a single item avoids the ``list(coll)[0]`` idiom that
         materialized and rendered the entire collection.
+
+        Integer indexing on an empty collection raises :class:`IndexError`
+        with a message naming the matched-0 condition instead of the bare
+        tuple index error.
         """
         items = tuple(self)
         if isinstance(index, slice):
             return self._rebuild(items[index])
-        return items[index]
+        if -len(items) <= index < len(items):
+            return items[index]
+        name = type(self).__name__.removeprefix("Concrete")
+        if items:
+            msg = f"{name} index {index} out of range — collection has {len(items)} item(s)"
+        else:
+            msg = (
+                f"empty {name} — nothing at index {index}: the scope had no items "
+                f"or a filter/predicate matched 0; probe with len() or .first() before indexing"
+            )
+        raise IndexError(msg)
 
     def __or__(self, other: Self) -> Self:
         """Union with another collection of the same type, deduplicated.

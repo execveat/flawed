@@ -35,6 +35,9 @@ dependencies = [
   "rich>=13.0",
 ]
 
+[project.optional-dependencies]
+shell = ["ipython>=8.0"]
+
 # ribrarian: optional private integration, reached via the guarded import in
 # src/flawed/_cli/ribrarian_bridge.py (not published).
 
@@ -47,6 +50,9 @@ dev = [
   "ruff>=0.8",
   "import-linter>=2.1",
   "types-PyYAML>=6.0",
+  # Runtime-optional (the `shell` extra), but dev/CI needs it installed to
+  # type-check and test the IPython path in src/flawed/_cli/shell.py.
+  "ipython>=8.0",
 ]
 
 [project.scripts]

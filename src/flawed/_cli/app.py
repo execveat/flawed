@@ -46,6 +46,7 @@ from flawed._cli.pipeline import (
     run_index,
     run_provider_engine,
     run_scan,
+    scan_requires_exclusive_lock,
 )
 from flawed._cli.profile import ScanProfiler
 from flawed._cli.ribrarian_bridge import HAS_RIBRARIAN, RibrarianBridgeError
@@ -456,6 +457,7 @@ def _print_version(ctx: click.Context, _param: object, value: bool) -> None:
 @click.group(cls=_DefaultScanGroup, context_settings=_CONTEXT_SETTINGS)
 @click.option(
     "--version",
+    "-V",
     is_flag=True,
     is_eager=True,
     expose_value=False,
@@ -1186,7 +1188,13 @@ def _do_scan(  # noqa: PLR0915
         overall_limit = config.timeouts.overall
         try:
             with overall_timeout(overall_limit):
-                lock = RepoLock(config.state_dir, identity)
+                # Shared lock for a pure warm-cache replay (lets a concurrent
+                # read-only pass — e.g. the flawed shell inspecting mid-scan —
+                # proceed); exclusive when we will re-extract L1 (FLAW-356).
+                exclusive = scan_requires_exclusive_lock(
+                    identity=identity, config=config, force_index=reindex
+                )
+                lock = RepoLock(config.state_dir, identity, exclusive=exclusive)
                 with lock:
                     exit_code = run_scan(
                         identity=identity,
@@ -1209,8 +1217,9 @@ def _do_scan(  # noqa: PLR0915
                         error=error,
                         use_cache=use_cache,
                         refresh_cache=refresh,
+                        read_only=not exclusive,
                     )
-        except LockHeldError:
+        except LockHeldError as exc:
             # A concurrent flawed process holds the repo lock: an internal/runtime
             # condition, not a usage error -> EXIT_INTERNAL (3) per the contract.
             if profiler is not None:
@@ -1219,12 +1228,14 @@ def _do_scan(  # noqa: PLR0915
             con.error(
                 f"Another flawed process is running on {identity.canonical!r}.",
             )
+            con.emit_error_document(exc, EXIT_INTERNAL)
             return EXIT_INTERNAL
         except PipelineError as exc:
             if profiler is not None:
                 profiler.record_error(str(exc))
                 profiler.write(exit_code=EXIT_INTERNAL)
             con.error(str(exc))
+            con.emit_error_document(exc, EXIT_INTERNAL)
             return EXIT_INTERNAL
         except OverallTimeoutError as exc:
             metrics.incomplete = True
@@ -1234,6 +1245,7 @@ def _do_scan(  # noqa: PLR0915
                 profiler.write(exit_code=EXIT_TIMEOUT)
             con.error(f"TIMEOUT: {exc}")
             con.show_scan_metrics(metrics)
+            con.emit_error_document(exc, EXIT_TIMEOUT)
             return EXIT_TIMEOUT
 
         if profiler is not None:
@@ -1404,6 +1416,41 @@ def completions_cmd(shell: str) -> None:
         raise click.ClickException(f"unsupported shell: {shell}")
     comp = comp_cls(cli, {}, "flawed", _COMPLETE_VAR)
     click.echo(comp.source())
+
+
+# ── New-rule command ─────────────────────────────────────────────
+
+
+@cli.command("new-rule", context_settings=_CONTEXT_SETTINGS)
+@click.argument("rule_id")
+@click.option(
+    "--dir",
+    "target_dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=Path("rules"),
+    show_default=True,
+    help="Directory to write the rule into (created if missing).",
+)
+def new_rule_cmd(rule_id: str, target_dir: Path) -> None:
+    """Scaffold a ready-to-run rule file for RULE_ID.
+
+    Writes a commented starter rule that already loads and runs via
+    ``--rules-dir``; edit its `detect` body and re-run. Refuses to overwrite an
+    existing file.
+    """
+    from flawed._cli.scaffold import scaffold_rule
+
+    try:
+        path = scaffold_rule(rule_id, target_dir)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except FileExistsError as exc:
+        raise click.ClickException(
+            f"{exc.args[0]} already exists -- refusing to overwrite. "
+            f"Pick a different rule id or --dir."
+        ) from exc
+    click.echo(f"Created {path}")
+    click.echo(f"Try it:  flawed scan <target> --rules-dir {path.parent} --include {rule_id}")
 
 
 # ── Config commands ──────────────────────────────────────────────
@@ -1667,6 +1714,41 @@ def explain_cmd(obj: _Ctx, rule_id: str, json_output: bool) -> None:
     help="Filter to one rule id and list its findings.",
 )
 @click.option(
+    "--severity",
+    "severity",
+    type=click.Choice(_SEVERITY_CHOICES),
+    default=None,
+    help="List only findings at exactly this severity.",
+)
+@click.option(
+    "--min-severity",
+    "min_severity",
+    type=click.Choice(_SEVERITY_CHOICES),
+    default=None,
+    help="List only findings at or above this severity on the ladder.",
+)
+@click.option(
+    "--path",
+    "path",
+    default=None,
+    help="List only findings whose location file path contains this substring.",
+)
+@click.option(
+    "-C",
+    "--context",
+    type=click.IntRange(min=0),
+    default=0,
+    show_default=True,
+    help="Show N source lines around each listed finding, read from --source-root.",
+)
+@click.option(
+    "--source-root",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=".",
+    show_default=True,
+    help="Repo root to resolve finding files against for --context.",
+)
+@click.option(
     "--diff",
     "diff_path",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
@@ -1690,6 +1772,11 @@ def explore_cmd(
     results: Path,
     group_by: str | None,
     rule_id: str | None,
+    severity: str | None,
+    min_severity: str | None,
+    path: str | None,
+    context: int,
+    source_root: Path,
     diff_path: Path | None,
     top: int,
     repl: bool | None,
@@ -1707,6 +1794,8 @@ def explore_cmd(
       flawed scan ./app --json > scan.json && flawed explore scan.json
       flawed explore scan.json --group-by rule
       flawed explore scan.json --rule value-flow
+      flawed explore scan.json --min-severity high --context 2
+      flawed explore scan.json --path api/ --source-root ./myrepo -C 3
       flawed explore scan.json --diff baseline.json
     """
     from flawed._cli.explore import explore_results
@@ -1717,8 +1806,13 @@ def explore_cmd(
             results,
             group_by=group_by,
             rule=rule_id,
+            severity=severity,
+            min_severity=min_severity,
+            path=path,
             diff=diff_path,
             top=top,
+            context=context,
+            source_root=source_root,
             interactive=interactive,
         )
     except ValueError as exc:
@@ -1726,6 +1820,158 @@ def explore_cmd(
         sys.exit(_EXIT_ERROR)
     if rendered is not None:
         click.echo(rendered, nl=False)
+
+
+# ── Shell command (live-model REPL, FLAW-381) ────────────────────
+
+
+@cli.command("shell", context_settings=_CONTEXT_SETTINGS)
+@_with_ribrarian
+@click.argument("target", required=False)
+@click.option(
+    "--rules-dir",
+    "rules_dirs",
+    multiple=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help=(
+        "Rule directory to load (repeatable). Overrides the built-in rules; "
+        "point at a directory of your own rule modules."
+    ),
+)
+@click.option("--data-dir", type=click.Path(path_type=Path), help="Override data directory.")
+@click.option(
+    "--smoke",
+    "--quick",
+    "smoke",
+    is_flag=True,
+    help="Load the fast built-in rule subset. Ignored if --rules-dir is given.",
+)
+@click.option(
+    "--run/--no-run",
+    "run_rules",
+    default=True,
+    help="Evaluate the loaded rules on entry (default); --no-run reaches the prompt first.",
+)
+@pass_ctx
+def shell_cmd(
+    obj: _Ctx,
+    target: str | None,
+    rules_dirs: tuple[Path, ...],
+    data_dir: Path | None,
+    smoke: bool,
+    run_rules: bool,
+    ribrarian: tuple[str, ...] = (),
+) -> None:
+    """Open a repo's live model in an interactive REPL for rule authoring.
+
+    \b
+    TARGET is a repo directory (default: cwd). The session binds the live model
+    (``repo``), the loaded rules and their ``findings``, ``run()`` to re-run, and
+    the selector namespaces — the whole author→run→inspect→tweak loop on one
+    prompt. A repo a prior ``flawed scan`` touched opens from its on-disk cache in
+    roughly CLI-warm time.
+
+    \b
+    Examples:
+      flawed shell ./app
+      flawed shell ./app --rules-dir ./my-rules
+      flawed shell ./app --no-run          # reach the prompt first, then run()
+    """
+    from flawed._cli.shell import run_shell
+
+    try:
+        repo_paths = resolve_targets((target,) if target else (), ribrarian)
+    except (TargetError, RibrarianBridgeError) as exc:
+        click.echo(f"error: {exc}", err=True)
+        sys.exit(_EXIT_ERROR)
+
+    run_shell(
+        repo_paths[0],
+        rules_dirs,
+        config_path=obj.config_path,
+        data_dir=data_dir,
+        smoke=smoke,
+        run_rules=run_rules,
+    )
+
+
+# ── Routes command (expanded L2 route model, FLAW-408) ───────────
+
+
+@cli.command("routes", context_settings=_CONTEXT_SETTINGS)
+@_with_ribrarian
+@click.argument("target", required=False)
+@click.option("--json", "json_output", is_flag=True, help="Emit the route model as JSON.")
+@click.option(
+    "--all-gaps",
+    "all_gaps",
+    is_flag=True,
+    help=(
+        "List every gap inline. By default a gap kind with more than 3 entries "
+        "on one route collapses to a count + first example (text view only; "
+        "--json always carries every gap)."
+    ),
+)
+@pass_ctx
+def routes_cmd(
+    obj: _Ctx,
+    target: str | None,
+    json_output: bool,
+    all_gaps: bool,
+    ribrarian: tuple[str, ...] = (),
+) -> None:
+    """List the expanded Layer 2 route model: URL rule, methods, handler, gaps.
+
+    \b
+    TARGET is a repo directory (default: cwd). Reads the model through the warm
+    read-only view -- the same on-disk cache a prior ``flawed scan`` populated --
+    so it does not re-run a scan when one is current. Every resolved route is
+    listed; a route the model could only partially resolve is shown WITH its
+    analysis gaps, so the listing measures true route recall (detected URLs /
+    actual URLs) rather than hiding what the engine does not yet know.
+
+    \b
+    Examples:
+      flawed routes ./app
+      flawed routes ./app --json > routes.json
+      flawed routes ./app --all-gaps                # expand collapsed gap kinds
+      flawed scan ./app && flawed routes ./app     # warm: reuses the scan cache
+    """
+    from flawed._cli.routes import (
+        build_route_records,
+        format_routes_json,
+        format_routes_text,
+    )
+    from flawed._session import open_repo_view
+
+    con = obj.console
+
+    try:
+        repo_paths = resolve_targets((target,) if target else (), ribrarian)
+    except (TargetError, RibrarianBridgeError) as exc:
+        con.error(str(exc))
+        sys.exit(_EXIT_ERROR)
+
+    repo_path = repo_paths[0]
+    try:
+        config = load_config(config_path=obj.config_path, repo_path=repo_path)
+    except ConfigError as exc:
+        con.error(f"Configuration error: {exc}")
+        sys.exit(_EXIT_ERROR)
+
+    try:
+        view = open_repo_view(repo_path, config=config)
+    except PipelineError as exc:
+        con.error(str(exc))
+        sys.exit(_EXIT_ERROR)
+
+    records = build_route_records(view.routes)
+    output = (
+        format_routes_json(records)
+        if json_output
+        else format_routes_text(records, all_gaps=all_gaps)
+    )
+    click.echo(output, nl=False)
 
 
 # ── Providers commands ───────────────────────────────────────────

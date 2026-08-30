@@ -14,6 +14,8 @@ from operator import attrgetter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
+import pytest
+
 from flawed import _routeless_warning
 from flawed._semantic._collections import (
     ConcreteFunctionCollection,
@@ -73,6 +75,23 @@ def test_getitem_slice_returns_same_type_collection() -> None:
     sub = coll[:2]
     assert isinstance(sub, ConcreteRouteCollection)
     assert [r.endpoint for r in sub] == ["e0", "e1"]
+
+
+def test_getitem_empty_collection_names_the_condition() -> None:
+    with pytest.raises(IndexError, match=r"empty RouteCollection — nothing at index 0"):
+        _routes(0)[0]
+    with pytest.raises(IndexError, match=r"matched 0; probe with len\(\) or \.first\(\)"):
+        _IntColl(())[0]
+
+
+def test_getitem_out_of_range_reports_size() -> None:
+    with pytest.raises(IndexError, match=r"_IntColl index 5 out of range — collection has 2 item"):
+        _IntColl((1, 2))[5]
+
+
+def test_getitem_negative_indexing_still_works() -> None:
+    assert _IntColl((1, 2, 3))[-1] == 3
+    assert _IntColl((1, 2, 3))[-3] == 1
 
 
 def test_or_union_dedups_hashable() -> None:

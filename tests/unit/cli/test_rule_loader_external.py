@@ -20,13 +20,50 @@ These pin the loader mechanics directly:
 from __future__ import annotations
 
 import logging
+import sys
+import types
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
-from flawed._cli.rules import discover_rule_files, load_configured_detectors
+import pytest
+
+from flawed._cli.rules import (
+    RuleExecutionError,
+    discover_rule_files,
+    load_configured_detectors,
+)
 from flawed._config.schema import ResolvedConfig, RuleConfig
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
+
+
+@contextmanager
+def _isolated_imports() -> Iterator[None]:
+    """Snapshot ``sys.path``/``sys.modules`` and restore them on exit.
+
+    The loader (``_ensure_on_syspath``) intentionally never unwinds ``sys.path``,
+    and importing a rule caches its helper modules (``_lib``, ``sharedhelp``, …) in
+    ``sys.modules``. Without isolation, a helper cached by one test can satisfy a
+    *different* test's import of the same name from a different tmp dir — a silent
+    false-pass that masks a real load failure (FLAW-398).
+    """
+    saved_path = sys.path[:]
+    saved_modules = set(sys.modules)
+    try:
+        yield
+    finally:
+        sys.path[:] = saved_path
+        for name in set(sys.modules) - saved_modules:
+            del sys.modules[name]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_rule_imports() -> Iterator[None]:
+    """Every loader test in this module runs with import-state isolation."""
+    with _isolated_imports():
+        yield
 
 
 def _config_for(rules_dir: Path) -> ResolvedConfig:
@@ -168,3 +205,54 @@ def test_builtin_library_still_loads(caplog) -> None:
     assert not any(
         r.name == "flawed.rules" and "no rule files" in r.message for r in caplog.records
     )
+
+
+def test_rules_dir_below_helper_root_gives_actionable_error(tmp_path: Path) -> None:
+    """--rules-dir at a subdir (helper `_lib` a level up) → actionable error.
+
+    Reproduces an external rule pack's `scanners/` layout mismatch (FLAW-384): a
+    rule nested under the pack imports a shared `_lib` package that lives at the
+    pack root, but `--rules-dir` is pointed at the *subdirectory*, so `_lib` is not on
+    ``sys.path``. The loader must fail LOUDLY with a message that names the missing
+    helper and the --rules-dir root convention — never a bare ``No module named``.
+    """
+    # A uniquely-named helper package so no other test's cached `_lib` in
+    # sys.modules can mask the mismatch (the loader never unwinds sys.path).
+    rule_src = _RULE_USING_LIB.replace("_lib.predicates", "_mm_lib.predicates").replace(
+        "test-rule-uses-lib", "test-rule-mismatch"
+    )
+    pack = tmp_path / "pack"
+    (pack / "scanners").mkdir(parents=True)
+    (pack / "scanners" / "rule_alpha.py").write_text(rule_src)
+    (pack / "_mm_lib").mkdir()
+    (pack / "_mm_lib" / "__init__.py").write_text("")
+    (pack / "_mm_lib" / "predicates.py").write_text(_LIB_PREDICATES)
+
+    # Wrong root: point at the subdir — `_mm_lib` is a sibling one level up.
+    config = _config_for(pack / "scanners")
+    with pytest.raises(RuleExecutionError) as excinfo:
+        load_configured_detectors(config, discover_rule_files(config))
+    msg = str(excinfo.value)
+    assert "_mm_lib" in msg  # names the missing helper
+    assert "--rules-dir" in msg  # explains the root convention
+    assert str(pack / "scanners") in msg  # names the current (wrong) root
+
+    # Positive control: pointing at the pack root (helper directly under it) loads.
+    assert "test-rule-mismatch" in _loaded_ids(pack)
+
+
+def test_import_isolation_restores_syspath_and_sysmodules() -> None:
+    """FLAW-398: the isolation context restores sys.path and drops leaked modules.
+
+    Directly proves the mechanism the autouse fixture relies on — state mutated
+    inside the context (a stray ``sys.path`` entry, a cached module) is gone on
+    exit — so a helper cached by one loader test cannot leak into the next and
+    silently satisfy its import from the wrong directory.
+    """
+    saved_path = sys.path[:]
+    assert "_flaw398_leak" not in sys.modules
+    with _isolated_imports():
+        sys.path.append("/tmp/flaw398-fake-root")
+        sys.modules["_flaw398_leak"] = types.ModuleType("_flaw398_leak")
+    assert sys.path == saved_path
+    assert "_flaw398_leak" not in sys.modules

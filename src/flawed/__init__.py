@@ -20,14 +20,16 @@ import warnings
 from importlib.metadata import version as _pkg_version
 from typing import TYPE_CHECKING
 
-from flawed._semantic import repo_view_from_artifacts, repo_view_from_path_cached
+from flawed._semantic import repo_view_from_artifacts
+from flawed._session import open_repo_view as _open_repo_view
 from flawed.calls import Argument, CallSite, Fn
 from flawed.conditions import Check
 from flawed.detector import detector
 from flawed.effects import Effect
-from flawed.findings import FindingCollection, load_findings
+from flawed.findings import AmbientGap, FindingCollection, GapSummary, load_findings
 from flawed.inputs import InputRead, InputSource
 from flawed.repo import RepoView
+from flawed.route import HttpMethod
 from flawed.severity import Severity
 
 if TYPE_CHECKING:
@@ -76,7 +78,7 @@ def open_repo(path: str, *, artifact_root: str | Path | None = None) -> RepoView
     """Load an analyzed repository and return the top-level navigation object.
 
     Constructs a Code Index (Layer 1), runs the Semantic Layer
-    interpreters (Layer 2), and returns a :class:`RepoView` -- the
+    providers (Layer 2), and returns a :class:`RepoView` -- the
     single entry point for all navigation and detection.
 
     Args:
@@ -97,13 +99,16 @@ def open_repo(path: str, *, artifact_root: str | Path | None = None) -> RepoView
 
     Note:
         Repeated calls for the same unchanged tree reuse an in-process cache
-        (FLAW-132), so iterative exploration does not re-pay the L2 build.  The
-        ``artifact_root`` path bypasses that memo (loading is already cheap).
+        (FLAW-132), and a tree previously scanned by the CLI is loaded from its
+        on-disk L1/L2 caches instead of being rebuilt (FLAW-378) — a fresh
+        process opens an already-scanned repo in roughly CLI-warm time.  The
+        ``artifact_root`` path bypasses both (loading committed artifacts is
+        already cheap).
     """
     if artifact_root is not None:
         view: RepoView = repo_view_from_artifacts(path, artifact_root)
     else:
-        view = repo_view_from_path_cached(path)
+        view = _open_repo_view(path)
     message = _routeless_warning(len(view.functions), len(view.routes), path)
     if message is not None:
         warnings.warn(message, RoutelessRepoWarning, stacklevel=2)
@@ -111,12 +116,15 @@ def open_repo(path: str, *, artifact_root: str | Path | None = None) -> RepoView
 
 
 __all__ = [
+    "AmbientGap",
     "Argument",
     "CallSite",
     "Check",
     "Effect",
     "FindingCollection",
     "Fn",
+    "GapSummary",
+    "HttpMethod",
     "InputRead",
     "InputSource",
     "RepoView",

@@ -18,7 +18,11 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from flawed._cli._code_signature import code_signature
+from flawed._cli._code_signature import (
+    L1_EXTRACTION_SIGNATURE_PATTERNS,
+    code_signature,
+    config_type_enrichment_signature,
+)
 from flawed._cli._observability import (
     LayerTimeoutError,
     PhaseMetrics,
@@ -28,9 +32,11 @@ from flawed._cli._observability import (
     record_scan_phase,
     rule_timeout,
 )
+from flawed._cli.provider_engine_cache import load_or_run_provider_engine
 from flawed._cli.rules import (
     RuleExecutionError,
     RuleProfile,
+    _user_rule_search_dirs,
     discover_rule_files,
     flow_query_stats_of,
     iter_detector_findings,
@@ -71,7 +77,6 @@ from flawed._index._pipeline import (
     load_index_from_artifacts,
     read_file_manifest,
     record_schema_fingerprint,
-    type_enrichment_signature,
     write_cache_key,
 )
 from flawed._index._structural import discover_python_files
@@ -139,19 +144,21 @@ def scan_exit_code(
     return EXIT_OK
 
 
-#: Glob (relative to the ``flawed`` package root) over the Layer 1 extraction
-#: source.  Its content hash (``extraction_code_signature``) was the L1 cache's
-#: identity gate (FLAW-207); under FLAW-344 (scheme C) it is **demoted to recorded
-#: provenance** — the gate is now ``L1_SCHEMA_VERSION`` + the record-schema
-#: fingerprint, so a behaviour-preserving ``_index`` refactor no longer
-#: invalidates the corpus.  The byte-hash is still computed and written for
-#: auditing, and ``tools.check_l1_schema`` uses it at commit time to enforce that
-#: any ``_index`` change is declared (preserving the anti-silent-FN guarantee).
-_L1_EXTRACTION_SIGNATURE_PATTERNS: tuple[str, ...] = ("_index/**/*.py",)
-
-
 class PipelineError(Exception):
     """Raised when a CLI pipeline step cannot continue."""
+
+
+class ReadOnlyReplayUnavailableError(PipelineError):
+    """A shared-lock (read-only) scan could not replay from the L1 cache.
+
+    Raised by :func:`run_index` when it is invoked with ``read_only=True`` but the
+    L1 artifact cache is not a clean hit (key mismatch or corrupt artifacts). It
+    means the pre-lock warmth probe went stale between taking the *shared* lock
+    and the replay — a concurrent re-extraction or a source edit in that window.
+    Re-extracting would ``shutil.rmtree``-clear and rewrite the per-repo dir,
+    which is unsafe while concurrent readers hold the shared lock, so we fail
+    closed here rather than corrupt a concurrent reader.
+    """
 
 
 @dataclass(frozen=True)
@@ -331,7 +338,12 @@ def _assemble_scan_record(
         ),
         artifacts=artifact_size_summary(artifact_dir) if artifact_dir is not None else {},
         rule_timings=tuple(
-            RuleTiming(rule_id=rp.rule_id, wall_ms=rp.wall_ms, finding_count=rp.finding_count)
+            RuleTiming(
+                rule_id=rp.rule_id,
+                wall_ms=rp.wall_ms,
+                finding_count=rp.finding_count,
+                timed_out=rp.timed_out,
+            )
             for rp in observation.rule_timings
         ),
         memory_trajectory=tuple(
@@ -369,6 +381,7 @@ def run_index(  # noqa: PLR0912, PLR0915
     config: ResolvedConfig,
     console: Console,
     force: bool = False,
+    read_only: bool = False,
     profile_phase: ProfilePhase | None = None,
     profiler: ScanProfiler | None = None,
     observation: _ScanObservation | None = None,
@@ -385,7 +398,15 @@ def run_index(  # noqa: PLR0912, PLR0915
         config: Fully resolved configuration.
         console: Output console.
         force: Re-extract even if a cached index exists.
+        read_only: Shared-lock replay mode. Serve only a clean L1 cache hit; if
+            the cache is not warm (key mismatch / corrupt / ``force``), raise
+            :class:`ReadOnlyReplayUnavailableError` instead of re-extracting —
+            re-extraction clears+rewrites the per-repo dir and is unsafe under a
+            shared lock. Callers pass ``read_only=not exclusive`` so the lock mode
+            and this guard always agree.
     """
+    if read_only and force:
+        raise ValueError("run_index: read_only and force are mutually exclusive")
     artifact_dir = repo_data_dir(config.data_dir, identity)
     mypy_batch_cache_dir = (
         config.state_dir / "mypy_batch" / repo_cache_name(identity)
@@ -396,14 +417,8 @@ def run_index(  # noqa: PLR0912, PLR0915
     console.status(f"Cache:  {artifact_dir}")
 
     content_hash = repo_content_hash(identity.path, config.cache_invalidation)
-    te_sig = type_enrichment_signature(
-        enable_mypy_batch=config.type_enrichment.enable_mypy_batch,
-        basedpyright_max_queries=config.type_enrichment.basedpyright_max_queries,
-        basedpyright_max_probe_files=config.type_enrichment.basedpyright_max_probe_files,
-        basedpyright_max_source_files=config.type_enrichment.basedpyright_max_source_files,
-        basedpyright_max_workspace_bytes=config.type_enrichment.basedpyright_max_workspace_bytes,
-    )
-    extraction_sig = code_signature(_L1_EXTRACTION_SIGNATURE_PATTERNS)
+    te_sig = config_type_enrichment_signature(config)
+    extraction_sig = code_signature(L1_EXTRACTION_SIGNATURE_PATTERNS)
     cache_status = "miss"
     # Derive the rebuild reason from the *existing* cache_key.json before any
     # re-extraction overwrites it (read-only; observation-only so a profiler-less
@@ -436,6 +451,11 @@ def run_index(  # noqa: PLR0912, PLR0915
                 progress=lambda message: console.verbose(message, level=1),
             )
         except CorruptCacheError as exc:
+            if read_only:
+                raise ReadOnlyReplayUnavailableError(
+                    f"L1 cache for {identity.canonical!r} is corrupt under a "
+                    "shared-lock read-only scan; re-run to rebuild."
+                ) from exc
             cache_status = "corrupt_reextract"
             console.warn(f"Corrupt cache artifacts ({exc}), re-extracting")
         else:
@@ -458,6 +478,18 @@ def run_index(  # noqa: PLR0912, PLR0915
                 observation.l1_cache_status = "hit"
                 observation.l1_invalidation_reason = None
             return index
+
+    # A shared-lock (read_only) pass must never reach the writing paths below:
+    # re-extraction shutil.rmtree-clears and rewrites the per-repo dir, unsafe
+    # while concurrent readers hold the shared lock. Getting here means the L1
+    # cache was NOT a clean hit (key went stale after the lock was taken, or the
+    # artifacts are corrupt), so fail closed rather than corrupt a reader.
+    if read_only:
+        raise ReadOnlyReplayUnavailableError(
+            f"L1 cache for {identity.canonical!r} was not warm for a shared-lock "
+            "read-only scan (it went stale after the lock was acquired); re-run "
+            "to rebuild under an exclusive lock."
+        )
 
     # -- Incremental path (cache miss but file manifest exists) ----------
     if not force:
@@ -732,6 +764,37 @@ def run_semantic(
     )
 
 
+def scan_requires_exclusive_lock(
+    *, identity: RepoIdentity, config: ResolvedConfig, force_index: bool
+) -> bool:
+    """Whether a ``flawed scan`` pass needs an EXCLUSIVE repo lock (vs shared).
+
+    A shared lock is safe only for a pure L1 cache-hit *replay* — the one path in
+    :func:`run_index` that never mutates the per-repo artifact dir. A shared pass
+    still writes the L2 provider-engine pickle and the L3 result cache, but those
+    are atomic per-PID ``tmp`` + ``os.replace`` writes (last-writer-wins on
+    identical keyed content), safe under concurrent readers. The ONLY
+    shared-unsafe operation is L1 re-extraction, which ``shutil.rmtree``-clears
+    and rewrites the dir — that happens on ``--reindex`` (force) or when the L1
+    cache key does not match the current source. So: exclusive iff we re-extract.
+
+    This is a *pre-lock* prediction; :func:`run_index` (called with
+    ``read_only=not exclusive``) re-checks the same key under the lock and fails
+    closed via :class:`ReadOnlyReplayUnavailableError` if it went stale, so a
+    wrong prediction can never rewrite L1 under a shared lock.
+    """
+    if force_index:
+        return True
+    artifact_dir = repo_data_dir(config.data_dir, identity)
+    content_hash = repo_content_hash(identity.path, config.cache_invalidation)
+    return not cache_key_matches(
+        artifact_dir,
+        content_hash=content_hash,
+        type_enrichment_signature=config_type_enrichment_signature(config),
+        extraction_code_signature=code_signature(L1_EXTRACTION_SIGNATURE_PATTERNS),
+    )
+
+
 def run_scan(  # noqa: PLR0912, PLR0915
     *,
     identity: RepoIdentity,
@@ -754,6 +817,7 @@ def run_scan(  # noqa: PLR0912, PLR0915
     error: bool = True,
     use_cache: bool = True,
     refresh_cache: bool = False,
+    read_only: bool = False,
 ) -> int:
     """Run the full analysis pipeline.
 
@@ -808,6 +872,12 @@ def run_scan(  # noqa: PLR0912, PLR0915
             console.warn("No detection rules matched the configured rule paths and filters.")
             console.show_scan_metrics(metrics)
             return 0
+    elif not semantic and _user_rule_search_dirs(config):
+        # The user pointed --rules-dir somewhere but --no-semantic skips L2, and L3
+        # rule execution needs the L2 model — so no rules load. Flag it so the summary
+        # says WHY (0 loaded because semantic is off), not a silent "0 loaded" that
+        # reads as "your rules found nothing" (FLAW-397).
+        metrics.rules_skipped_no_semantic = True
 
     # Phase 1: Layer 1 index
     index: CodeIndex | None = None
@@ -832,6 +902,7 @@ def run_scan(  # noqa: PLR0912, PLR0915
                     config=config,
                     console=console,
                     force=force_index,
+                    read_only=read_only,
                     profile_phase=profile_phase,
                     profiler=profiler,
                     observation=observation,
@@ -1184,6 +1255,36 @@ def _run_l3_rules(  # noqa: PLR0912, PLR0915
                     )
                 )
                 continue
+            # Timeout marker (FLAW-379): a detector that timed out at budget B is
+            # not re-run while the current budget is no larger — otherwise it burns
+            # the full cap on EVERY warm scan (the 60s-per-run collapse on a large app). A
+            # raised --rule-timeout or --refresh (read_enabled False) recomputes.
+            cached_timeout = (
+                result_cache.get_timeout(detector) if result_cache is not None else None
+            )
+            if (
+                cached_timeout is not None
+                and rule_timeout_seconds is not None
+                and rule_timeout_seconds <= cached_timeout
+            ):
+                skipped += 1
+                if metrics is not None:
+                    metrics.timed_out_rules.append(detector.rule_id)
+                    metrics.incomplete = True
+                console.warn(
+                    f"{detector.rule_id} timed out at {cached_timeout:g}s before; skipping "
+                    f"(raise --rule-timeout above {cached_timeout:g}s or --refresh to retry)"
+                )
+                rule_profiles.append(
+                    RuleProfile(
+                        rule_id=detector.rule_id,
+                        wall_ms=0.0,
+                        finding_count=0,
+                        finding_gap_count=0,
+                        timed_out=True,
+                    )
+                )
+                continue
             try:
                 with rule_timeout(detector.rule_id, rule_timeout_seconds):
                     import time as _time
@@ -1236,6 +1337,21 @@ def _run_l3_rules(  # noqa: PLR0912, PLR0915
                 if metrics is not None:
                     metrics.timed_out_rules.append(detector.rule_id)
                     metrics.incomplete = True
+                # Persist a timeout marker so warm re-runs skip this detector instead
+                # of re-burning the whole budget every scan (FLAW-379). Record a
+                # profile entry too, so --profile shows the budget-burner rather than
+                # silently dropping the one rule that dominated the run.
+                if result_cache is not None and rule_timeout_seconds is not None:
+                    result_cache.put_timeout(detector, rule_timeout_seconds)
+                rule_profiles.append(
+                    RuleProfile(
+                        rule_id=detector.rule_id,
+                        wall_ms=float(rule_timeout_seconds or 0) * 1000,
+                        finding_count=0,
+                        finding_gap_count=0,
+                        timed_out=True,
+                    )
+                )
             except RuleExecutionError as exc:
                 console.warn(f"Rule error: {exc}")
                 skipped += 1
@@ -1243,6 +1359,7 @@ def _run_l3_rules(  # noqa: PLR0912, PLR0915
         findings = tuple(all_findings)
         if metrics is not None:
             metrics.rules_executed = executed
+            metrics.rules_cache_hit = cache_hits
             metrics.rules_skipped = skipped
             metrics.finding_count = total_finding_count
             metrics.retained_finding_count = retained_finding_count
@@ -1307,38 +1424,9 @@ def run_provider_engine(
     computed and stored (FLAW-189). A cache miss/corruption never fails the
     scan — it recomputes (see :mod:`flawed._cli.provider_engine_cache`).
     """
-    if cache is not None:
-        cached = cache.load()
-        if cached is not None:
-            if observation is not None:
-                observation.l2_cache = "hit"
-            return cached
+    result, status = load_or_run_provider_engine(engine, index, config=config, cache=cache)
     if observation is not None:
-        # ``cache is None`` ⇒ caching disabled (--no-cache); record it distinctly
-        # from a genuine keyed miss so the sweep can tell the two apart.
-        observation.l2_cache = "miss" if cache is not None else "disabled"
-    result = _run_provider_engine_uncached(engine, index, config=config)
-    if cache is not None:
-        cache.store(result)
+        # ``disabled`` (cache is None ⇒ --no-cache) is recorded distinctly from a
+        # genuine keyed miss so the sweep can tell the two apart.
+        observation.l2_cache = status
     return result
-
-
-def _run_provider_engine_uncached(
-    engine: ProviderEngine,
-    index: CodeIndex,
-    *,
-    config: ResolvedConfig,
-) -> ProviderEngineResult:
-    result = engine.run(index)
-
-    entries = config.providers.entries
-    if not entries:
-        return result
-
-    disabled = {provider_id for provider_id, entry in entries.items() if entry.enable is False}
-    forced = {provider_id for provider_id, entry in entries.items() if entry.enable is not False}
-    active = set(result.active_provider_ids)
-    selected = (active - disabled) | forced
-    if selected == active:
-        return result
-    return engine.run(index, provider_ids=tuple(sorted(selected)))

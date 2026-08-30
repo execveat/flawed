@@ -5,6 +5,7 @@ from __future__ import annotations
 
 def test_top_level_imports() -> None:
     from flawed import (
+        HttpMethod,
         RepoView,
         detector,
         open_repo,
@@ -13,6 +14,7 @@ def test_top_level_imports() -> None:
     assert callable(open_repo)
     assert callable(detector)
     assert RepoView is not None
+    assert HttpMethod is not None
 
 
 def test_core_imports() -> None:

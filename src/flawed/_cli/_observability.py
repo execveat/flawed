@@ -112,7 +112,24 @@ def sample_rss_bytes() -> tuple[int, str]:
 # ── Timeout exceptions ──────────────────────────────────────────
 
 
-class LayerTimeoutError(Exception):
+class DeadlineExceededError(Exception):
+    """Base for any wall-clock deadline breach (overall / layer / rule).
+
+    A deadline is raised asynchronously by the ``SIGALRM`` handler, so it can
+    surface *inside* arbitrary code — including a detector's finding iterator.
+    Boundary code that broadly catches ``Exception`` to attribute rule *errors*
+    (e.g. :func:`flawed._cli.rules.iter_detector_findings`) MUST let a
+    ``DeadlineExceededError`` propagate unchanged, or the pipeline's timeout arm is
+    bypassed and the breach is silently mis-reported as a generic rule error
+    (fail-open telemetry: ``timed_out_rules=[]``, ``incomplete=false``, and the
+    rule re-runs to the cap on every warm scan because nothing marks it timed
+    out). Making the three timeout errors a distinct exception *type* — rather
+    than relying on ``except Exception`` ordering alone — is what keeps that
+    guarantee robust as new catch sites are added (FLAW-379).
+    """
+
+
+class LayerTimeoutError(DeadlineExceededError):
     """Raised when a layer exceeds its time budget."""
 
     def __init__(self, layer: str, limit_seconds: int | float) -> None:
@@ -121,7 +138,7 @@ class LayerTimeoutError(Exception):
         super().__init__(f"Layer {layer!r} exceeded {_format_seconds(limit_seconds)}s timeout")
 
 
-class RuleTimeoutError(Exception):
+class RuleTimeoutError(DeadlineExceededError):
     """Raised when a single rule exceeds its time budget."""
 
     def __init__(self, rule_id: str, limit_seconds: int | float) -> None:
@@ -130,7 +147,7 @@ class RuleTimeoutError(Exception):
         super().__init__(f"Rule {rule_id!r} exceeded {_format_seconds(limit_seconds)}s timeout")
 
 
-class OverallTimeoutError(Exception):
+class OverallTimeoutError(DeadlineExceededError):
     """Raised when the whole scan exceeds its time budget."""
 
     def __init__(self, limit_seconds: int | float) -> None:
@@ -337,7 +354,18 @@ class ScanMetrics:
     flawed_version: str = ""
     rules_loaded: int = 0
     rules_executed: int = 0
+    #: Detectors served from the L3 results cache (FLAW-379). Surfacing this closes
+    #: the telemetry gap where a warm scan showed ``rules_executed=0`` with no
+    #: visible reason: executed + cache-hit + skipped account for every detector,
+    #: so a 0-executed run reads as "all cached", not "nothing ran".
+    rules_cache_hit: int = 0
     rules_skipped: int = 0
+    #: True when the user configured a ``--rules-dir`` but rules were NOT loaded
+    #: because ``--no-semantic`` was passed (L3 rule execution needs the L2 model,
+    #: so rule discovery is gated on ``--semantic``). Without this, the summary read
+    #: "Rules: 0 loaded ... COMPLETE" with no hint the rules were skipped by the
+    #: flag rather than genuinely absent (FLAW-397).
+    rules_skipped_no_semantic: bool = False
     finding_count: int = 0
     retained_finding_count: int = 0
     findings_truncated: bool = False
@@ -391,6 +419,8 @@ class ScanMetrics:
             "target": self.target,
             "rules_loaded": self.rules_loaded,
             "rules_executed": self.rules_executed,
+            "rules_cache_hit": self.rules_cache_hit,
+            "rules_skipped": self.rules_skipped,
             "incomplete": self.incomplete,
             "overall_timed_out": self.overall_timed_out,
             "timed_out_layers": self.timed_out_layers,

@@ -108,8 +108,9 @@ def test_color_never_strips_ansi() -> None:
     assert "\x1b[" not in out.getvalue()
 
 
-def test_color_always_emits_ansi_into_pipe() -> None:
+def test_color_always_emits_ansi_into_pipe(monkeypatch: object) -> None:
     # StringIO is not a TTY; --color=always must still emit ANSI.
+    monkeypatch.delenv("NO_COLOR", raising=False)  # type: ignore[attr-defined]
     console, out, _err = _console(color="always")
     console.show_findings((_rf("r1", severity=Severity.CRITICAL, file="a.py", line=1),))
     assert "\x1b[" in out.getvalue()

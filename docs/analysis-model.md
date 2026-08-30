@@ -145,6 +145,14 @@ built — the engine records an `AnalysisGap` rather than silently producing a
 clean negative. Gaps propagate automatically through the layers and surface on
 the findings they affect. A missing analysis is always made explicit.
 
+Because gaps are ordinary data, the model's incompleteness is **inspectable**,
+not buried: `flawed routes` lists each reconstructed route with any gaps it
+carries, and `flawed shell` opens the whole live model — routes, functions,
+flows, and their gaps — for interactive interrogation (see
+[cli.md](cli.md#inspecting-the-route-model)). Making the model this observable is
+what keeps the analysis simple to iterate on: a miss you can see is a miss you
+can fix.
+
 ---
 
 ## Where next

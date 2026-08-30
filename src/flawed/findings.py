@@ -123,6 +123,28 @@ class FindingRecord:
             lines.append("  (suppressed)")
         return "\n".join(lines)
 
+    def source(self, root: str | Path, *, context: int = 2) -> str | None:
+        """Render source lines around this finding's location, or ``None``.
+
+        Reads the file at ``root / location.file`` and returns up to
+        ``2*context + 1`` lines centred on the finding line — each prefixed with
+        its line number and a ``>`` marker on the finding line. Returns ``None``
+        when the finding has no location or the file cannot be read (best-effort
+        for display — it never raises).
+
+        Mirrors :meth:`flawed.route.Route.source`, but a ``FindingRecord`` loaded
+        from a results document has no repo attached, so the *root* to resolve
+        the (repo-relative) location file against is passed in.
+        """
+        from pathlib import Path as _Path
+
+        if self.location is None:
+            return None
+        lines = _read_source_lines(_Path(root), self.location.file)
+        if lines is None:
+            return None
+        return _render_source_window(lines, self.location.line, context)
+
 
 @dataclass(frozen=True)
 class FindingDiff:
@@ -147,6 +169,48 @@ def _coerce_severity(value: Severity | str) -> Severity:
     return value if isinstance(value, Severity) else Severity.parse(value)
 
 
+@dataclass(frozen=True)
+class AmbientGap:
+    """A deduplicated ambient (file-level) gap relocated out of findings (FLAW-383)."""
+
+    kind: str
+    affected_file: str | None
+    affected_function: str | None
+    message: str
+    finding_count: int
+
+
+@dataclass(frozen=True)
+class GapSummary:
+    """Run-level summary of ambient gaps relocated out of findings; empty when none."""
+
+    gaps: tuple[AmbientGap, ...] = ()
+    relocated: int = 0
+
+    def __bool__(self) -> bool:
+        return bool(self.gaps)
+
+    @property
+    def distinct(self) -> int:
+        return len(self.gaps)
+
+    def by_file(self) -> dict[str | None, int]:
+        """Each affected file -> count of distinct ambient gaps, descending."""
+        counts: dict[str | None, int] = {}
+        for gap in self.gaps:
+            counts[gap.affected_file] = counts.get(gap.affected_file, 0) + 1
+        return dict(sorted(counts.items(), key=lambda kv: kv[1], reverse=True))
+
+    def top_files(self, n: int = 10) -> list[tuple[str | None, int]]:
+        return list(self.by_file().items())[:n]
+
+    def __repr__(self) -> str:
+        return (
+            f"GapSummary(distinct={self.distinct}, relocated={self.relocated}, "
+            f"files={len(self.by_file())})"
+        )
+
+
 class FindingCollection(_CollectionOps[FindingRecord]):
     """An immutable, filterable collection of :class:`FindingRecord`.
 
@@ -157,10 +221,15 @@ class FindingCollection(_CollectionOps[FindingRecord]):
     original is never mutated.
     """
 
-    __slots__ = ("_items",)
+    __slots__ = ("_gap_summary", "_items")
 
-    def __init__(self, items: tuple[FindingRecord, ...] = ()) -> None:
+    def __init__(
+        self,
+        items: tuple[FindingRecord, ...] = (),
+        gap_summary: GapSummary | None = None,
+    ) -> None:
         self._items = tuple(items)
+        self._gap_summary = gap_summary if gap_summary is not None else GapSummary()
 
     def __iter__(self) -> Iterator[FindingRecord]:
         return iter(self._items)
@@ -175,7 +244,15 @@ class FindingCollection(_CollectionOps[FindingRecord]):
 
     def where(self, predicate: Callable[[FindingRecord], bool]) -> FindingCollection:
         """Keep only findings matching *predicate*."""
-        return FindingCollection(tuple(r for r in self._items if predicate(r)))
+        return FindingCollection(
+            tuple(r for r in self._items if predicate(r)),
+            gap_summary=self._gap_summary,
+        )
+
+    @property
+    def gap_summary(self) -> GapSummary:
+        """Run-level ambient-gap summary (FLAW-383/392); empty when none. Survives filtering."""
+        return self._gap_summary
 
     def first(self) -> FindingRecord | None:
         """First finding, or ``None`` if empty."""
@@ -244,6 +321,36 @@ class FindingCollection(_CollectionOps[FindingRecord]):
     pretty = detail
 
 
+# ── source rendering ──────────────────────────────────────────────
+
+_SOURCE_CACHE: dict[tuple[str, str], list[str] | None] = {}
+
+
+def _read_source_lines(root: Path, rel_file: str) -> list[str] | None:
+    """Read and cache a source file's lines, or ``None`` if unreadable."""
+    cache_key = (str(root), rel_file)
+    if cache_key not in _SOURCE_CACHE:
+        try:
+            text: str | None = (root / rel_file).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = None
+        _SOURCE_CACHE[cache_key] = text.splitlines() if text is not None else None
+    return _SOURCE_CACHE[cache_key]
+
+
+def _render_source_window(lines: list[str], line: int, context: int) -> str | None:
+    """Render ``2*context+1`` numbered lines centred on *line*, marking it, or ``None``."""
+    if not 1 <= line <= len(lines):
+        return None
+    start = max(1, line - context)
+    end = min(len(lines), line + context)
+    width = len(str(end))
+    return "\n".join(
+        f"    {'>' if n == line else ' '} {str(n).rjust(width)} | {lines[n - 1]}"
+        for n in range(start, end + 1)
+    )
+
+
 # ── loading ───────────────────────────────────────────────────────
 
 
@@ -271,7 +378,9 @@ def load_findings(path: str | Path) -> FindingCollection:
 
     if isinstance(data.get("findings"), list):
         records = tuple(_record_from_json(f, i) for i, f in enumerate(data["findings"]))
-        return FindingCollection(records)
+        return FindingCollection(
+            records, gap_summary=_gap_summary_from_json(data.get("gap_summary"))
+        )
     if isinstance(data.get("runs"), list):
         return FindingCollection(_records_from_sarif(data["runs"]))
 
@@ -288,6 +397,28 @@ def _require(finding: dict[str, Any], key: str, index: int) -> str:
         msg = f"finding #{index}: missing required string field {key!r}"
         raise ValueError(msg)
     return value
+
+
+def _gap_summary_from_json(raw: object) -> GapSummary:
+    if not isinstance(raw, dict):
+        return GapSummary()
+    raw_gaps = raw.get("gaps")
+    if not isinstance(raw_gaps, list):
+        return GapSummary()
+    gaps = tuple(
+        AmbientGap(
+            kind=str(g.get("kind", "")),
+            affected_file=g.get("affected_file"),
+            affected_function=g.get("affected_function"),
+            message=str(g.get("message", "")),
+            finding_count=int(g.get("finding_count", 0)),
+        )
+        for g in raw_gaps
+        if isinstance(g, dict)
+    )
+    relocated_raw = raw.get("relocated", 0)
+    relocated = relocated_raw if isinstance(relocated_raw, int) else 0
+    return GapSummary(gaps=gaps, relocated=relocated)
 
 
 def _location_from_dict(raw: object) -> FindingLocation | None:

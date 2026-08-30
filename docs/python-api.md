@@ -6,7 +6,9 @@ its model, and trace how values flow. This is the fastest way to understand a
 codebase before writing a rule against it.
 
 For authoring detection rules, see [Writing rules](writing-rules.md); for the
-model those rules query, see [Analysis model](analysis-model.md).
+model those rules query, see [Analysis model](analysis-model.md). `flawed shell`
+([cli.md](cli.md#interactive-shell)) wraps this same API in a ready-made REPL with
+the model, rules, and findings pre-bound — this page is the library underneath it.
 
 ## Opening a repository
 
@@ -17,8 +19,10 @@ kb = open_repo("path/to/app")
 ```
 
 `open_repo(path)` runs the pipeline and returns a `RepoView` — the single entry
-point for navigation. Repeated calls on an unchanged tree reuse an in-process
-cache, so iterative exploration does not re-pay the build.
+point for navigation. It consumes the on-disk cache tiers a prior `flawed scan`
+(or `open_repo`) populated, so opening a repository that has already been scanned
+is a warm load rather than a full rebuild; repeated calls in one process reuse an
+in-process cache on top of that. Iterative exploration does not re-pay the build.
 
 If a substantial repository yields **zero routes**, `open_repo` emits a
 `RoutelessRepoWarning` — usually the path points above the application package,
@@ -39,15 +43,15 @@ kb.gaps          # analysis gaps (where the engine lost confidence)
 Collections behave like immutable sequences and compose with chainable filters:
 
 ```python
-kb.routes[0]                                   # index → element
+kb.routes[0]                                    # index → element
 kb.routes[:5]                                   # slice → a new RouteCollection
-kb.routes.where(lambda r: r.method == "POST")   # arbitrary predicate
+kb.routes.where(lambda r: r.url_rule.startswith("/api"))  # arbitrary predicate
 kb.functions.named("login")                     # by name
 kb.functions.decorated_with("login_required")   # by decorator
 kb.classes.subclasses_of("Resource")            # by base class
-kb.routes.count_by(lambda r: r.method)          # Counter({'GET': 35, 'POST': 58})
-kb.routes.group_by(lambda r: r.method)          # dict[str, RouteCollection]
-kb.routes.tabulate("method", "path")            # aligned columns to stdout
+kb.routes.count_by(lambda r: r.group)           # Counter({'auth': 12, 'api': 40, None: 8})
+kb.routes.group_by(lambda r: r.group)           # dict[str | None, RouteCollection]
+kb.routes.tabulate("url_rule", "endpoint")      # aligned columns to stdout
 ```
 
 Every object and collection has a concise `__repr__`, so echoing one in a REPL
@@ -61,11 +65,23 @@ exactly one matches).
 Each route exposes scopes — slices of the call graph reachable from its handler:
 
 ```python
-route = kb.routes.where(lambda r: r.path == "/users/<id>").one()
+route = kb.routes.with_path("/users/<id>").one()
 
 route.body         # the handler function itself
 route.reachable    # everything called transitively from the handler
 route.full_stack   # reachable + framework lifecycle (before/after hooks, guards)
+```
+
+Route methods are typed atoms, not strings: `route.methods` is a
+`frozenset[HttpMethod]`, so `"POST" in route.methods` is always `False`. Compare
+against the enum, or filter with the `accepting` predicate factory:
+
+```python
+from flawed import HttpMethod
+from flawed.route import POST, accepting
+
+HttpMethod.POST in route.methods     # membership test with the enum
+kb.routes.where(accepting(POST))     # filter routes by accepted method
 ```
 
 On any scope you ask what happens inside it:
@@ -100,7 +116,9 @@ for read in route.reachable.reads(Query()):
 reverse and for provenance across transforms. Pair flow with `scope.conditions()`
 to see whether a guard sits between a source and a sink.
 
-To read the underlying source for any route or function, call `.source()`.
+To read the underlying source for any route or function, call `.source()` — it is
+a method, not an attribute (`route.source` yields a bound method, not text), and
+takes the number of surrounding lines to include: `route.source(context=3)`.
 
 ## Exploring findings
 

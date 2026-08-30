@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from flawed._cli.rules import RuleExplanation, RuleFinding, RuleSummary
     from flawed._cli.suppression import SuppressionRecord
     from flawed._config.schema import ResolvedConfig
-    from flawed.core import Location
+    from flawed.core import AnalysisGap, Location
     from flawed.evidence import Evidence, Finding
 
 
@@ -98,6 +98,8 @@ def _make_rich(file: IO[str], color: str, width: int | None) -> RichConsole:
         kwargs["width"] = width
     if color == "always":
         kwargs["force_terminal"] = True
+        kwargs["no_color"] = False  # explicit always overrides NO_COLOR in the env
+        kwargs["color_system"] = "standard"
     elif color == "never":
         kwargs["force_terminal"] = False
         kwargs["no_color"] = True
@@ -538,6 +540,22 @@ class Console:
         }
         self._out.file.write(f"{json.dumps(payload, indent=2, sort_keys=True)}\n")
 
+    def emit_error_document(self, exc: BaseException, exit_code: int) -> None:
+        """Machine-readable failure document (FLAW-382).
+
+        In machine mode a failed scan must still produce parseable stdout —
+        a redirected ``--json > out.json`` must never be left 0-byte/ambiguous.
+        No-op outside machine mode (human runs keep stderr-only errors).
+        """
+        if not self.machine_mode:
+            return
+        payload = {
+            "schema": "flawed/error/v1",
+            "error": {"type": type(exc).__name__, "message": str(exc)},
+            "exit_code": exit_code,
+        }
+        self._out.file.write(f"{json.dumps(payload, indent=2, sort_keys=True)}\n")
+
     # ── Orientation dashboard (stdout: bare `flawed`) ─────────────
 
     def show_dashboard(
@@ -611,6 +629,11 @@ class Console:
             f"{metrics.rules_executed} executed, "
             f"{metrics.rules_skipped} skipped",
         ]
+        if metrics.rules_skipped_no_semantic:
+            lines.append(
+                "[dim]           rules require --semantic (on by default); "
+                "skipped under --no-semantic[/]"
+            )
         findings_line = f"[bold]Findings:[/]   {metrics.finding_count}"
         if metrics.findings_truncated:
             findings_line += f" ({metrics.retained_finding_count} retained for output)"
@@ -805,6 +828,9 @@ class Console:
             "suppressed_count": len(suppressed),
             "findings": entries,
         }
+        gap_summary = _build_gap_summary(findings, suppressed)
+        if gap_summary is not None:
+            payload["gap_summary"] = gap_summary
         if metrics is not None:
             payload["metadata"] = metrics.to_metadata_dict()
         self._out.file.write(f"{json.dumps(payload, indent=2, sort_keys=True)}\n")
@@ -878,10 +904,80 @@ def _format_dict(d: dict[str, Any]) -> str:
     return ", ".join(f"{k}={v!r}" for k, v in sorted(d.items()))
 
 
+def _gap_to_dict(gap: AnalysisGap) -> dict[str, str | None]:
+    """Serialize an :class:`~flawed.core.AnalysisGap` to a JSON dict.
+
+    Shared by the per-finding ``gaps`` array and the run-level ``gap_summary``
+    so the two never drift in shape.
+    """
+    return {
+        "kind": gap.kind.value,
+        "message": gap.message,
+        "affected_file": gap.affected_file,
+        "affected_function": gap.affected_function,
+    }
+
+
+def _cited_files(finding: Finding) -> set[str]:
+    """Files the finding directly points at — its registration + evidence loci.
+
+    Deliberately derived only from ``Location`` data (the finding's own
+    ``location`` and each evidence item's ``location``), never from the evidence
+    *fact*: the results cache slims ``Evidence.fact`` away before pickling
+    (``result_cache._slim_finding`` — a ~450x pickle shrink justified by "nothing
+    that consumes a cached finding reads .fact"), but keeps ``.location``.  Keying
+    relevance off locations therefore yields the *same* partition on a cold and a
+    warm (cache-served) scan; keying it off ``fact.function`` would silently
+    relocate every gap on a cached rerun.
+    """
+    files: set[str] = set()
+    if finding.location is not None and finding.location.file:
+        files.add(finding.location.file)
+    for item in finding.evidence_items:
+        loc = item.location
+        if loc is not None and loc.file:
+            files.add(loc.file)
+    return files
+
+
+def _partition_finding_gaps(
+    finding: Finding,
+) -> tuple[list[AnalysisGap], list[AnalysisGap]]:
+    """Split a finding's gaps into ``(own, ambient)``.
+
+    A gap is the finding's *own* when it is attributed to a function
+    (``affected_function`` set) **and** sits in a file the finding directly cites
+    (see :func:`_cited_files`); it stays inline on the finding.  Everything else is
+    *ambient* and is relocated once into the run-level ``gap_summary``:
+
+    * the file-level inference flood (``affected_function is None`` — "basedpyright
+      returned Unknown" on some file), which on a real repo is the bulk of the
+      volume; and
+    * gaps on transitively-reachable functions in *other* files — ``Route.gaps``
+      unions the handler with all reachable functions, so a finding otherwise
+      repeats the whole reachable set's gaps (measured 101x duplication, a single
+      finding carrying 344 gaps, ~79k entries collapsing to ~0.8k).
+
+    Nothing is dropped — only placement changes, so the fidelity guarantee (an
+    honest gap for every limitation) holds; the union of every finding's own gaps
+    and the summary equals the original distinct set.
+    """
+    cited = _cited_files(finding)
+    own: list[AnalysisGap] = []
+    ambient: list[AnalysisGap] = []
+    for gap in finding.gaps:
+        if gap.affected_function is not None and gap.affected_file in cited:
+            own.append(gap)
+        else:
+            ambient.append(gap)
+    return own, ambient
+
+
 def _finding_to_dict(
     item: RuleFinding, *, suppression: SuppressionRecord | None = None
 ) -> dict[str, Any]:
     finding = item.finding
+    own_gaps, _ambient_gaps = _partition_finding_gaps(finding)
     payload: dict[str, Any] = {
         "rule_id": item.rule_id,
         "rule_path": _display_rule_path(item.rule_path),
@@ -891,15 +987,7 @@ def _finding_to_dict(
         "summary": finding.summary,
         "location": _location_to_dict(finding.location),
         "evidence": [_evidence_to_dict(evidence) for evidence in finding.evidence_items],
-        "gaps": [
-            {
-                "kind": gap.kind.value,
-                "message": gap.message,
-                "affected_file": gap.affected_file,
-                "affected_function": gap.affected_function,
-            }
-            for gap in finding.gaps
-        ],
+        "gaps": [_gap_to_dict(gap) for gap in own_gaps],
         # Suppressed findings are emitted (never silently dropped) and flagged,
         # so suppressions stay auditable in machine output (FLAW-148).
         "suppressed": suppression is not None,
@@ -912,6 +1000,64 @@ def _finding_to_dict(
             "justification": suppression.justification,
         }
     return payload
+
+
+# Identity of a distinct gap for run-level deduplication.
+_GapKey = tuple[str, str | None, str | None, str]
+
+
+def _build_gap_summary(
+    findings: Sequence[RuleFinding],
+    suppressed: Sequence[SuppressionRecord] = (),
+) -> dict[str, object] | None:
+    """Aggregate the ambient (relocated) gaps across all findings, deduplicated.
+
+    Ambient gaps repeat heavily — a reachable file's inference failure lands on
+    every finding that reaches it — so they are collapsed to one entry per
+    distinct ``(kind, affected_file, affected_function, message)`` with a
+    ``finding_count`` recording how many findings carried it.  Insertion order is
+    preserved for stable output.  Returns ``None`` when nothing was relocated, so
+    a clean scan stays uncluttered.
+
+    Together with each finding's inline ``gaps`` (its own), this array holds every
+    distinct gap the scan produced: relocated, never dropped.
+    """
+    counts: dict[_GapKey, int] = {}
+    order: list[_GapKey] = []
+    relocated = 0
+    # ``suppressed`` records wrap a RuleFinding in ``.finding``; findings are
+    # already RuleFindings — normalize both to the underlying Finding.
+    rule_findings = [*findings, *(rec.finding for rec in suppressed)]
+    for rule_finding in rule_findings:
+        _own, ambient = _partition_finding_gaps(rule_finding.finding)
+        for gap in ambient:
+            key: _GapKey = (
+                gap.kind.value,
+                gap.affected_file,
+                gap.affected_function,
+                gap.message,
+            )
+            if key not in counts:
+                counts[key] = 0
+                order.append(key)
+            counts[key] += 1
+            relocated += 1
+    if not order:
+        return None
+    return {
+        "distinct": len(order),
+        "relocated": relocated,
+        "gaps": [
+            {
+                "kind": kind,
+                "affected_file": afile,
+                "affected_function": afunc,
+                "message": message,
+                "finding_count": counts[(kind, afile, afunc, message)],
+            }
+            for (kind, afile, afunc, message) in order
+        ],
+    }
 
 
 def _evidence_to_dict(evidence: Evidence) -> dict[str, Any]:

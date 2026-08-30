@@ -10,6 +10,25 @@ inputs, effects, call graph, value flow), see [analysis-model.md](analysis-model
 
 ---
 
+## The authoring loop
+
+Rules are meant to be written *interactively*, not batch-compiled. `flawed shell
+TARGET --rules-dir ./rules` opens the live model with your rules loaded, runs
+them, and drops you at a prompt where the whole loop lives on one surface:
+inspect a finding, read the source that matched (`show(...)`), ask why a route
+did or did not resolve (`repo.routes` — and the analysis gaps a partial match
+leaves behind), edit the rule file, and `%rerun` — only the detector whose file
+changed re-runs. The model opens from the warm scan cache in about a second, so
+the edit→rerun pivot is immediate and a single-rule change stays proportional to
+that one rule.
+
+Author against the shell; reach for `flawed scan --rules-dir` when you want a
+full, scriptable one-shot run, and `flawed routes` to see the whole reconstructed
+route model (with its gaps) at a glance. All three read the same model through
+the same warm cache. See [cli.md](cli.md#authoring-rules-interactively).
+
+---
+
 ## The smallest rule
 
 A rule is a generator function decorated with `@detector`. It receives a
@@ -324,7 +343,10 @@ The bundled rules are a small starting set. Point the scanner at your own direct
 flawed scan TARGET --rules-dir /abs/path/to/myrules   # replaces the built-ins
 ```
 
-The discovery model is deliberately simple:
+`flawed scan` is the full one-shot run; for the interactive author→run→inspect→
+`%rerun` loop over the same `--rules-dir`, use `flawed shell TARGET --rules-dir …`
+([the authoring loop](#the-authoring-loop)). Both load rules the same way, and
+the discovery model is deliberately simple:
 
 - A module is a rule **iff** it carries an `@detector` — helper modules with no
   detector are never mistaken for rules.
@@ -343,6 +365,35 @@ myrules/
   inputs_to_writes.py        # carries @detector → a rule
 ```
 
+### The `--rules-dir` root convention (shared helpers)
+
+Only the directory you pass to `--rules-dir` is placed on `sys.path`. A rule's
+`from _lib import …` therefore resolves **only when `_lib/` sits directly under
+that root** — even though rule files themselves may be nested in subdirectories
+below it. Discovery recurses; the import path does not.
+
+```
+mypack/                      # ← point --rules-dir HERE
+  _lib/                      # directly under the root → importable as `_lib`
+    predicates.py
+  scanners/
+    auth/
+      identity.py            # `from _lib import marker` works
+```
+
+Pointing `--rules-dir` at `mypack/scanners` (a subdirectory) would find
+`identity.py` but leave `_lib/` — a sibling one level up — off `sys.path`, so the
+import fails. The loader makes this **loud and actionable**: it names the missing
+helper, the current rule root(s), and the fix (point `--rules-dir` at the
+directory that contains the helper, not a subdirectory of it). It is never a
+silent miss.
+
+One corollary: **each independently-loadable rule pack needs its own root with
+its helper package directly inside it.** Two packs that keep helpers at different
+levels (say `packA/_lib/` and `packB/sub/_shared/`) cannot both load from a
+single `--rules-dir` — give each its own root, or hoist their helpers so one root
+covers both.
+
 See [cli.md](cli.md) for the full scan workflow and output formats.
 
 ---
@@ -355,6 +406,13 @@ silently dropping the case. Gaps propagate automatically from extraction through
 the model into findings: when a gap affects a finding it appears in
 `Finding.gaps`. Rule authors never create or check for gaps explicitly. A
 missing analysis is made explicit, not masked as a clean negative.
+
+Because gaps are data, they are **observable** — which is what makes a miss
+debuggable instead of invisible. When a rule doesn't fire where you expected,
+that is the first thing to check: `flawed routes` flags a partially-resolved
+route inline with its gaps, `findings.with_gap()` filters the findings that
+carry one, and `Finding.gaps` / `route.gaps` expose them in the shell. "Why
+didn't this match?" is usually answered by a gap the engine already recorded.
 
 ---
 
