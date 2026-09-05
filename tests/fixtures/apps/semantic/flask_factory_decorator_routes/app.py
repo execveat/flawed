@@ -8,7 +8,7 @@ single shared line. Historically every nested route anchored onto the
 findings all mis-located to line 614, destroying navigability).
 
 The collapse was a *route location-attribution* defect, not the L1
-function-location bug the original ticket hypothesised — L1 always recorded each
+function-location bug the original ticket suspected — L1 always recorded each
 nested ``def``/decorator on its correct line. FLAW-301's AST-only ``_index``
 rewrite fixed the downstream attribution; this fixture pins the property so it
 cannot silently regress.

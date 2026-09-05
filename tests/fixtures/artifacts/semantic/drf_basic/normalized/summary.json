@@ -8,10 +8,10 @@
   "fatal_errors": 0,
   "functions": 7,
   "imports": 11,
-  "l1_schema_version": "1",
-  "pipeline_version": "0.6.0",
+  "l1_schema_version": "5",
+  "pipeline_version": "0.6.2",
   "record_schema_fingerprint": "913f0190fc3be738",
   "symbol_refs": 31,
   "type_enrichment_facts": 12,
-  "value_flow_edges": 66
+  "value_flow_edges": 79
 }

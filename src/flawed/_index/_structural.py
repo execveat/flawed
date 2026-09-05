@@ -1887,7 +1887,7 @@ def _apply_structural_resolution_passes(
     output = _apply_assignment_alias_resolution(output, repo_root, namespace_roots)
     output = _apply_project_import_validation(output, repo_root, python_files, namespace_roots)
     output = _apply_class_hierarchy(output)
-    output = _apply_receiver_method_call_resolution(output)
+    output = _apply_receiver_method_call_resolution(output, repo_root)
     output = _apply_super_call_resolution(output)
     output = _apply_constructor_call_resolution(output)
     return _apply_orm_query_chain_resolution(output)

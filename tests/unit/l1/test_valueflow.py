@@ -204,7 +204,13 @@ class TestAssignmentEdges:
             aliases=(),
             functions=(),
         )
-        assert len(edges) == 3
+        # One assignment edge each, plus the derived operand of each
+        # arithmetic value: ``x`` feeds ``y`` and ``y`` feeds ``z`` (FLAW-437).
+        assert len(edges) == 5
+        derived = {
+            (e.source_expr, e.target_expr) for e in edges if e.kind == FlowKind.TRANSFORM_INPUT
+        }
+        assert derived == {("x", "y"), ("y", "z")}
 
     def test_containing_function_propagated(self) -> None:
         edges, _ = extract_value_flow(
@@ -475,7 +481,7 @@ class TestPerElementUnpackingEdges:
         assert ("y", "b") in pairs
 
     def test_mismatched_arity_produces_aggregate_edge(self) -> None:
-        """``a, b = some_func()`` → one aggregate edge (can't decompose)."""
+        """``a, b = some_func()`` → one aggregate edge, plus each name as an element."""
         a = AssignmentFact(
             target="a, b",
             target_location=_span(10),
@@ -485,10 +491,16 @@ class TestPerElementUnpackingEdges:
             containing_function_fqn="mod.fn",
         )
         edges, _ = extract_value_flow(assignments=(a,), aliases=(), functions=())
-        assert len(edges) == 1
-        assert edges[0].kind == FlowKind.UNPACK
-        assert edges[0].source_expr == "some_func()"
-        assert edges[0].target_expr == "a, b"
+        aggregate = [e for e in edges if e.kind == FlowKind.UNPACK]
+        assert len(aggregate) == 1
+        assert aggregate[0].source_expr == "some_func()"
+        assert aggregate[0].target_expr == "a, b"
+        # Each target is part of the value (not all of it): provenance only.
+        elements = {(e.source_expr, e.target_expr, e.kind) for e in edges if e not in aggregate}
+        assert elements == {
+            ("some_func()", "a", FlowKind.TRANSFORM_INPUT),
+            ("some_func()", "b", FlowKind.TRANSFORM_INPUT),
+        }
 
     def test_three_element_unpack(self) -> None:
         """``a, b, c = x, y, z`` → three per-element edges."""
@@ -515,9 +527,11 @@ class TestPerElementUnpackingEdges:
             containing_function_fqn="mod.fn",
         )
         edges, _ = extract_value_flow(assignments=(a,), aliases=(), functions=())
-        assert len(edges) == 1
-        assert edges[0].kind == FlowKind.UNPACK
-        assert edges[0].target_expr == "a, *b"
+        aggregate = [e for e in edges if e.kind == FlowKind.UNPACK]
+        assert len(aggregate) == 1
+        assert aggregate[0].target_expr == "a, *b"
+        elements = {(e.target_expr, e.kind) for e in edges if e not in aggregate}
+        assert elements == {("a", FlowKind.TRANSFORM_INPUT), ("b", FlowKind.TRANSFORM_INPUT)}
 
 
 class TestAnnotatedAssignmentEdges:
@@ -783,7 +797,8 @@ class TestCombined:
             call_edges=(call,),
             returns=(return_fact,),
         )
-        assert len(edges) == 5
+        # ... plus ``x`` -> ``y`` as the derived operand of ``x + 1`` (FLAW-437).
+        assert len(edges) == 6
         kinds = {e.kind for e in edges}
         assert FlowKind.ASSIGN in kinds
         assert FlowKind.ALIAS in kinds
@@ -946,3 +961,125 @@ class TestYieldEdges:
         assert edges[0].kind == FlowKind.YIELD
         assert edges[0].source_expr == "other_gen()"
         assert edges[0].target_expr == "yield"
+
+
+class TestDerivedOperandEdges:
+    """FLAW-437: computed values carry the provenance of their operands."""
+
+    @staticmethod
+    def _derived(edges: tuple[object, ...], target: str) -> set[str]:
+        return {
+            e.source_expr  # type: ignore[attr-defined]
+            for e in edges
+            if e.kind == FlowKind.TRANSFORM_INPUT and e.target_expr == target  # type: ignore[attr-defined]
+        }
+
+    def test_returned_comparison_derives_from_its_operand(self) -> None:
+        edges, _ = extract_value_flow(
+            assignments=(),
+            aliases=(),
+            functions=(),
+            returns=(_return_fact("token is not None", 5),),
+        )
+        assert self._derived(edges, "return") == {"token"}
+
+    def test_returned_projection_derives_from_its_base(self) -> None:
+        edges, _ = extract_value_flow(
+            assignments=(),
+            aliases=(),
+            functions=(),
+            returns=(_return_fact("api_token.user", 5), _return_fact("auth_header[7:]", 6)),
+        )
+        assert self._derived(edges, "return") == {"api_token", "auth_header"}
+
+    def test_returned_container_keeps_return_kind_components(self) -> None:
+        edges, _ = extract_value_flow(
+            assignments=(),
+            aliases=(),
+            functions=(),
+            returns=(_return_fact("{'user': user}", 5),),
+        )
+        components = {e.source_expr for e in edges if e.kind == FlowKind.RETURN}
+        assert components == {"{'user': user}", "user"}
+
+    def test_assigned_operators_and_fstrings_derive_from_operands(self) -> None:
+        edges, _ = extract_value_flow(
+            assignments=(
+                _assignment("a", "x or y", 1, 1),
+                _assignment("b", "not x", 2, 2),
+                _assignment("c", "f'Bearer {token}'", 3, 3),
+                _assignment("d", "row.owner.id", 4, 4),
+            ),
+            aliases=(),
+            functions=(),
+        )
+        assert self._derived(edges, "a") == {"x", "y"}
+        assert self._derived(edges, "b") == {"x"}
+        assert self._derived(edges, "c") == {"token"}
+        assert self._derived(edges, "d") == {"row.owner", "row"}
+
+    def test_literals_contribute_no_operands(self) -> None:
+        edges, _ = extract_value_flow(
+            assignments=(_assignment("a", "None is True", 1, 1),),
+            aliases=(),
+            functions=(),
+        )
+        assert self._derived(edges, "a") == set()
+
+
+class TestBranchTestEdges:
+    """FLAW-437: a branch test's operands are value-flow nodes at the test."""
+
+    @staticmethod
+    def _edges(expression: str) -> set[tuple[str, str]]:
+        from flawed._index._valueflow import BranchTest
+
+        test = BranchTest(
+            expression=expression, location=_span(9), containing_function_fqn="mod.hook"
+        )
+        edges, _ = extract_value_flow(
+            assignments=(), aliases=(), functions=(), branch_tests=(test,)
+        )
+        assert all(e.kind == FlowKind.TRANSFORM_INPUT for e in edges)
+        assert all(e.containing_function_fqn == "mod.hook" for e in edges)
+        return {(e.source_expr, e.target_expr) for e in edges}
+
+    def test_call_result_test_is_a_node_for_return_stitching(self) -> None:
+        # ``if helper():`` — the call result flows into the test.
+        assert self._edges("helper()") == {("helper()", "if")}
+
+    def test_method_call_on_a_value_is_fed_by_its_receiver(self) -> None:
+        # Spelled as L2 spells the operand (``ast.unparse``: single quotes).
+        assert self._edges('auth_header.startswith("Bearer ")') == {
+            ("auth_header", "auth_header.startswith('Bearer ')"),
+            ("auth_header.startswith('Bearer ')", "if"),
+        }
+
+    def test_comparison_operands_and_negation(self) -> None:
+        assert self._edges("not load_user(token) is not None") == {
+            ("token", "load_user(token)"),
+            ("load_user(token)", "if"),
+        }
+
+    def test_bare_name_and_literal_need_no_edges(self) -> None:
+        assert self._edges("token") == set()
+        assert self._edges("True") == set()
+
+
+def test_branch_tests_from_cfgs_collects_condition_blocks() -> None:
+    from flawed._index._types import CFGBlock
+    from flawed._index._valueflow import branch_tests_from_cfgs
+
+    block = CFGBlock(
+        id=1,
+        statements=(),
+        successors=(),
+        predecessors=(),
+        condition_expr="helper()",
+        condition_location=_span(4),
+    )
+    plain = CFGBlock(id=2, statements=(), successors=(), predecessors=(), condition_expr=None)
+    tests = branch_tests_from_cfgs({"mod.hook": ((block, plain), (), ())})
+    assert [(t.expression, t.location.line, t.containing_function_fqn) for t in tests] == [
+        ("helper()", 4, "mod.hook")
+    ]

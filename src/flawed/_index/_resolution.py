@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING
 
 import libcst as cst
 
+from flawed._index._bindings import FunctionBindings, function_bindings_at
 from flawed._index._parsing import parse_analyzed_module
 from flawed._index._types import (
     AliasFact,
     AliasMechanism,
     AssignmentFact,
+    AssignmentKind,
     CallEdge,
     ClassRecord,
     DecoratorFact,
@@ -24,6 +26,7 @@ from flawed._index._types import (
     FunctionRecord,
     ImportFact,
     ResolutionStatus,
+    ReturnFact,
     SourceSpan,
     SymbolRef,
 )
@@ -2828,26 +2831,163 @@ def _apply_project_import_validation(
     )
 
 
-def _apply_receiver_method_call_resolution(output: StructuralOutput) -> StructuralOutput:
+def _apply_receiver_method_call_resolution(
+    output: StructuralOutput, repo_root: Path | None = None
+) -> StructuralOutput:
     """Resolve receiver-relative method calls after class hierarchy enrichment."""
     if not output.classes or not output.functions or not output.call_edges:
         return output
 
     class_by_fqn = {class_.fqn: class_ for class_ in output.classes}
     function_by_fqn = {function.fqn: function for function in output.functions}
+    local_classes = (
+        _LocalInstanceClasses(output, class_by_fqn, function_by_fqn, repo_root)
+        if repo_root is not None
+        else None
+    )
 
     call_edges = tuple(
-        _resolve_receiver_call_edge(edge, function_by_fqn, class_by_fqn)
+        _resolve_receiver_call_edge(edge, function_by_fqn, class_by_fqn, local_classes)
         for edge in output.call_edges
     )
     return replace(output, call_edges=call_edges)
+
+
+class _LocalInstanceClasses:
+    """The project class a function-local name is provably an instance of (FLAW-434).
+
+    ``a = Cls(...); a.m()`` leaves L1 with a ``<fn>.<locals>.a.m`` placeholder.
+    The local's class is known when **every** binding of the name in the
+    function constructs the same project class: directly (``a = Cls()``,
+    ``a: Cls = Cls()``) or through a project factory whose every ``return``
+    constructs that class (``a = make()``).  Any other binding -- a parameter,
+    an unpacking/augmented assignment, a ``for``/``with``/``except``/walrus
+    target, ``del``, a nested ``nonlocal``, a call to anything else, or a body
+    that does not parse -- leaves the name unknown, so the placeholder stays
+    exactly as L1 produced it.
+
+    Runs before constructor redirection, so a constructor call edge's
+    ``callee_fqn`` is still the class FQN.
+    """
+
+    def __init__(
+        self,
+        output: StructuralOutput,
+        class_by_fqn: dict[str, ClassRecord],
+        function_by_fqn: dict[str, FunctionRecord],
+        repo_root: Path,
+    ) -> None:
+        self._class_by_fqn = class_by_fqn
+        self._function_by_fqn = function_by_fqn
+        self._repo_root = repo_root
+        self._lines_by_file: dict[str, list[str]] = {}
+        self._bindings: dict[tuple[str, str], list[AssignmentFact]] = {}
+        for assignment in output.assignments:
+            if assignment.containing_function_fqn is not None:
+                key = (assignment.containing_function_fqn, assignment.target)
+                self._bindings.setdefault(key, []).append(assignment)
+        self._calls_by_line: dict[tuple[str, str, int], list[CallEdge]] = {}
+        for edge in output.call_edges:
+            line_key = (edge.caller_fqn, edge.location.file, edge.location.line)
+            self._calls_by_line.setdefault(line_key, []).append(edge)
+        self._returns: dict[str, list[ReturnFact]] = {}
+        for return_fact in output.returns:
+            self._returns.setdefault(return_fact.containing_function_fqn, []).append(return_fact)
+
+    def class_of(self, function: FunctionRecord, name: str) -> ClassRecord | None:
+        bound = self._function_bindings(function)
+        if bound is None or not bound.only_assigned(name):
+            return None
+        bindings = self._bindings.get((function.fqn, name), ())
+        if not bindings:
+            return None
+        classes = {self._constructed_class(function.fqn, binding) for binding in bindings}
+        if len(classes) != 1:
+            return None
+        (class_fqn,) = classes
+        return None if class_fqn is None else self._class_by_fqn.get(class_fqn)
+
+    def _function_bindings(self, function: FunctionRecord) -> FunctionBindings | None:
+        lines = self._lines_by_file.get(function.file)
+        if lines is None:
+            try:
+                lines = (self._repo_root / function.file).read_text().splitlines()
+            except (OSError, UnicodeDecodeError):
+                lines = []
+            self._lines_by_file[function.file] = lines
+        return function_bindings_at(lines, function.location) if lines else None
+
+    def _constructed_class(self, fqn: str, binding: AssignmentFact) -> str | None:
+        if binding.kind not in {AssignmentKind.SIMPLE, AssignmentKind.ANNOTATED}:
+            return None
+        call = self._call_producing(fqn, binding.value_expression, binding.value_location)
+        if call is None or call.callee_fqn is None:
+            return None
+        if call.callee_fqn in self._class_by_fqn:
+            return call.callee_fqn
+        return self._factory_class(call.callee_fqn)
+
+    def _factory_class(self, factory_fqn: str) -> str | None:
+        if factory_fqn not in self._function_by_fqn:
+            return None
+        returns = self._returns.get(factory_fqn, ())
+        classes: set[str | None] = set()
+        for return_fact in returns:
+            if return_fact.expression is None or return_fact.expression_location is None:
+                return None
+            call = self._call_producing(
+                factory_fqn, return_fact.expression, return_fact.expression_location
+            )
+            classes.add(
+                call.callee_fqn
+                if call is not None and call.callee_fqn in self._class_by_fqn
+                else None
+            )
+        if len(classes) != 1:
+            return None
+        (class_fqn,) = classes
+        return class_fqn
+
+    def _call_producing(self, fqn: str, expression: str, location: SourceSpan) -> CallEdge | None:
+        """The call edge whose result *is* ``expression`` (``Cls(...)``), else ``None``."""
+        callee_text = _called_text(expression)
+        if callee_text is None:
+            return None
+        return next(
+            (
+                edge
+                for edge in self._calls_by_line.get((fqn, location.file, location.line), ())
+                if edge.call_expression == callee_text
+            ),
+            None,
+        )
+
+
+def _called_text(expression: str) -> str | None:
+    """``"pkg.Cls"`` for ``"pkg.Cls(...)"``; ``None`` unless the whole value is one call."""
+    try:
+        node = ast.parse(expression.strip(), mode="eval").body
+    except SyntaxError:
+        return None
+    if not isinstance(node, ast.Call):
+        return None
+    if not isinstance(node.func, ast.Name | ast.Attribute):
+        return None
+    return ast.unparse(node.func)
 
 
 def _resolve_receiver_call_edge(
     edge: CallEdge,
     function_by_fqn: dict[str, FunctionRecord],
     class_by_fqn: dict[str, ClassRecord],
+    local_classes: _LocalInstanceClasses | None = None,
 ) -> CallEdge:
+    local_call = _local_receiver_call_from_placeholder(edge)
+    if local_call is not None and local_classes is not None:
+        return _resolve_local_receiver_call(
+            edge, *local_call, function_by_fqn, class_by_fqn, local_classes
+        )
+
     receiver_call = _receiver_call_from_placeholder(edge)
     if receiver_call is None:
         return edge
@@ -2896,6 +3036,46 @@ def _resolve_receiver_call_for_function(
 
     reason = _RECEIVER_MRO_INCOMPLETE if not class_.mro_complete else _RECEIVER_METHOD_MISSING
     return _unresolved_receiver_edge(edge, reason)
+
+
+def _resolve_local_receiver_call(
+    edge: CallEdge,
+    receiver_name: str,
+    method_name: str,
+    function_by_fqn: dict[str, FunctionRecord],
+    class_by_fqn: dict[str, ClassRecord],
+    local_classes: _LocalInstanceClasses,
+) -> CallEdge:
+    """Resolve ``a.m()`` for a local ``a`` bound to one project class (FLAW-434).
+
+    Monotone: only a provable class with a method found in its MRO rewrites the
+    edge; every other case returns the edge unchanged.
+    """
+    function = function_by_fqn.get(edge.caller_fqn)
+    if function is None:
+        return edge
+    class_ = local_classes.class_of(function, receiver_name)
+    if class_ is None:
+        return edge
+    target = _resolve_method_in_mro(class_, method_name, class_by_fqn)
+    if target is None:
+        return edge
+    return replace(
+        edge, callee_fqn=target, resolution=ResolutionStatus.RESOLVED, unresolved_reason=None
+    )
+
+
+def _local_receiver_call_from_placeholder(edge: CallEdge) -> tuple[str, str] | None:
+    """``("a", "m")`` for a ``<caller>.<locals>.a.m`` placeholder with a non-self receiver."""
+    if edge.callee_fqn is None:
+        return None
+    prefix = f"{edge.caller_fqn}.<locals>."
+    if not edge.callee_fqn.startswith(prefix):
+        return None
+    parts = edge.callee_fqn.removeprefix(prefix).split(".")
+    if len(parts) != 2 or parts[0] in {"self", "cls"} or not parts[0].isidentifier():
+        return None
+    return parts[0], parts[1]
 
 
 def _receiver_call_from_placeholder(edge: CallEdge) -> tuple[str, str | None] | None:

@@ -13,6 +13,8 @@ cross-function tracking.
 
 from __future__ import annotations
 
+import ast
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import libcst as cst
@@ -24,20 +26,38 @@ from flawed._index._types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from flawed._index._types import (
         AliasFact,
         AssignmentFact,
         AttributeAccess,
         CallEdge,
+        CFGBlock,
         ComprehensionBindingFact,
         ExtractionError,
         FunctionRecord,
         ReturnFact,
+        SourceSpan,
         YieldFact,
     )
 
 _PASS_NAME = "value_flow"
 _PASS_VERSION = "0.1.0"
+
+
+@dataclass(frozen=True)
+class BranchTest:
+    """A branch-test expression (``if``/``while``/ternary) from the CFG pass."""
+
+    expression: str
+    """Source text of the test expression."""
+
+    location: SourceSpan
+    """Source location of the test expression."""
+
+    containing_function_fqn: str
+    """FQN of the function containing the test."""
 
 
 def _provenance() -> ExtractionProvenance:
@@ -58,6 +78,7 @@ def extract_value_flow(
     comprehension_bindings: tuple[ComprehensionBindingFact, ...] = (),
     attribute_writes: tuple[AttributeAccess, ...] = (),
     yields: tuple[YieldFact, ...] = (),
+    branch_tests: tuple[BranchTest, ...] = (),
 ) -> tuple[tuple[ValueFlowEdge, ...], tuple[ExtractionError, ...]]:
     """Build intra-function value-flow edges from structural facts.
 
@@ -84,6 +105,9 @@ def extract_value_flow(
     yields:
         Yield expression facts whose yielded values become yield
         structural flow edges.
+    branch_tests:
+        Branch-test expressions from the CFG pass whose operands become
+        branch-test nodes fed by their derived operands.
 
     Returns
     -------
@@ -126,6 +150,20 @@ def extract_value_flow(
                         )
                     )
                 continue
+            # ``a, b = f()``: each target is an element of the value -- part of
+            # it, not all of it (TRANSFORM_INPUT), so the names are nodes too.
+            edges.extend(
+                ValueFlowEdge(
+                    source_expr=a.value_expression,
+                    source_location=a.value_location,
+                    target_expr=element,
+                    target_location=a.target_location,
+                    kind=FlowKind.TRANSFORM_INPUT,
+                    containing_function_fqn=a.containing_function_fqn,
+                    provenance=prov,
+                )
+                for element in _unpack_target_elements(a.target)
+            )
 
         edges.append(
             ValueFlowEdge(
@@ -165,7 +203,7 @@ def extract_value_flow(
                     containing_function_fqn=a.containing_function_fqn,
                     provenance=prov,
                 )
-                for operand_expr in _transform_operand_sources(a.value_expression)
+                for operand_expr in _derived_operand_sources(a.value_expression)
             )
 
     # Chained assignment inter-target edges (rightmost → next left).
@@ -270,19 +308,23 @@ def extract_value_flow(
             )
 
     # 5. Return expression edges: expression values flow to the return
-    #    statement.  L2 owns return-to-caller stitching.
+    #    statement.  L2 owns return-to-caller stitching.  A returned compound
+    #    value is decomposed exactly like an assigned one (``return token is not
+    #    None`` / ``return row.user`` / ``return header[7:]`` derive the result
+    #    from ``token`` / ``row`` / ``header``): components keep the RETURN kind,
+    #    derived operands are TRANSFORM_INPUT (provenance, not whole value).
     edges.extend(
-        ValueFlowEdge(
-            source_expr=return_fact.expression,
-            source_location=return_fact.expression_location,
+        edge
+        for return_fact in returns
+        for edge in _value_edges(
+            return_fact.expression,
+            return_fact.expression_location,
             target_expr="return",
             target_location=return_fact.statement_location,
             kind=FlowKind.RETURN,
             containing_function_fqn=return_fact.containing_function_fqn,
             provenance=prov,
         )
-        for return_fact in returns
-        if return_fact.expression is not None and return_fact.expression_location is not None
     )
 
     # 6. Comprehension binding edges: the iterable feeding a ``for`` clause
@@ -318,20 +360,29 @@ def extract_value_flow(
 
     # 8. Yield expression edges: value flows from the yielded expression
     #    to the yield point.  Bare ``yield`` (no expression) produces no
-    #    value edge, matching the return-edge convention.
+    #    value edge, matching the return-edge convention.  Decomposed like a
+    #    returned value.
     edges.extend(
-        ValueFlowEdge(
-            source_expr=yld.expression,
-            source_location=yld.expression_location,
+        edge
+        for yld in yields
+        for edge in _value_edges(
+            yld.expression,
+            yld.expression_location,
             target_expr="yield",
             target_location=yld.statement_location,
             kind=FlowKind.YIELD,
             containing_function_fqn=yld.containing_function_fqn,
             provenance=prov,
         )
-        for yld in yields
-        if yld.expression is not None and yld.expression_location is not None
     )
+
+    # 9. Branch-test edges: the operands of an ``if``/``while``/ternary test
+    #    are values like any other.  Each operand (``f()`` / ``x.startswith(p)``
+    #    / ``x`` / the sides of a comparison) is a node at the test location, fed
+    #    by its derived operands, so a decision's test can be traced back to the
+    #    request values it is computed from -- and a call whose result *is* the
+    #    test has a caller-side node for L2's return stitching.
+    edges.extend(edge for test in branch_tests for edge in _branch_test_edges(test, prov))
 
     # No errors expected in this pass — it's purely structural transformation.
     return tuple(edges), ()
@@ -367,6 +418,27 @@ def _try_decompose_unpack(
     if len(targets) < 2 or len(targets) != len(values):
         return None
     return list(zip(values, targets, strict=True))
+
+
+def _unpack_target_elements(target_csv: str) -> tuple[str, ...]:
+    """The leaf targets of an unpacking target list (``a, (b, *c)`` -> a, b, c)."""
+    try:
+        statement = ast.parse(f"{target_csv} = None").body[0]
+    except SyntaxError:
+        return ()
+    if not isinstance(statement, ast.Assign):
+        return ()
+    leaves: list[str] = []
+    pending: list[ast.expr] = [statement.targets[0]]
+    while pending:
+        node = pending.pop(0)
+        if isinstance(node, ast.Tuple | ast.List):
+            pending[:0] = node.elts
+        elif isinstance(node, ast.Starred):
+            pending.insert(0, node.value)
+        else:
+            leaves.append(ast.unparse(node))
+    return tuple(leaves) if len(leaves) > 1 else ()
 
 
 def _expression_component_sources(value_expression: str) -> tuple[str, ...]:
@@ -490,6 +562,241 @@ def _append_transform_operand(
         return
     if isinstance(expression, (cst.Name, cst.Attribute, cst.Subscript)):
         operands.append(_render_expression(expression))
+
+
+def _derived_operand_sources(value_expression: str) -> tuple[str, ...]:
+    """Return the operands a computed value is *derived* from (provenance, not identity).
+
+    A superset of :func:`_transform_operand_sources`: besides call receivers and
+    arguments it peels the operands of comparisons (``token is not None``),
+    boolean and arithmetic operators (``a or b``, ``a + b``), negation
+    (``not a``), f-string interpolations, and the base of an attribute or
+    subscript projection (``row.user`` -> ``row``; ``header[7:]`` -> ``header``).
+    Every operand that is itself a value reference (name, attribute, subscript,
+    call) is emitted *and* peeled recursively, so ``a.b.c`` reaches ``a.b`` and
+    ``a``.  Literals contribute nothing.  Callers emit these as
+    :attr:`~flawed._index._types.FlowKind.TRANSFORM_INPUT` edges: the value
+    carries the operand's provenance but is not the operand unchanged.
+    """
+    try:
+        expression = cst.parse_expression(value_expression)
+    except cst.ParserSyntaxError:
+        return ()
+
+    operands: list[str] = []
+    _collect_derived_operands(expression, operands)
+    return tuple(dict.fromkeys(operands))
+
+
+def _collect_derived_operands(expression: cst.BaseExpression, operands: list[str]) -> None:
+    """Collect the derived operands of *expression* (not *expression* itself)."""
+    if isinstance(expression, cst.Call):
+        if isinstance(expression.func, cst.Attribute):
+            _append_derived_operand(expression.func.value, operands)
+        for argument in expression.args:
+            if not argument.star:
+                _append_derived_operand(argument.value, operands)
+    elif isinstance(expression, cst.Comparison):
+        _append_derived_operand(expression.left, operands)
+        for target in expression.comparisons:
+            _append_derived_operand(target.comparator, operands)
+    elif isinstance(expression, (cst.BooleanOperation, cst.BinaryOperation)):
+        _append_derived_operand(expression.left, operands)
+        _append_derived_operand(expression.right, operands)
+    elif isinstance(expression, cst.UnaryOperation):
+        _append_derived_operand(expression.expression, operands)
+    elif isinstance(expression, (cst.Attribute, cst.Subscript)):
+        _append_derived_operand(expression.value, operands)
+    elif isinstance(expression, cst.FormattedString):
+        for part in expression.parts:
+            if isinstance(part, cst.FormattedStringExpression):
+                _append_derived_operand(part.expression, operands)
+
+
+_LITERAL_NAMES = frozenset({"None", "True", "False"})
+
+
+def _append_derived_operand(expression: cst.BaseExpression, operands: list[str]) -> None:
+    if isinstance(expression, cst.Name) and expression.value in _LITERAL_NAMES:
+        return
+    if isinstance(expression, (cst.Name, cst.Attribute, cst.Subscript, cst.Call)):
+        operands.append(_render_expression(expression))
+        _collect_derived_operands(expression, operands)
+        return
+    if isinstance(
+        expression,
+        (
+            cst.Comparison,
+            cst.BooleanOperation,
+            cst.BinaryOperation,
+            cst.UnaryOperation,
+            cst.FormattedString,
+        ),
+    ):
+        _collect_derived_operands(expression, operands)
+
+
+def _value_edges(
+    expression: str | None,
+    expression_location: SourceSpan | None,
+    *,
+    target_expr: str,
+    target_location: SourceSpan,
+    kind: FlowKind,
+    containing_function_fqn: str | None,
+    provenance: ExtractionProvenance,
+) -> list[ValueFlowEdge]:
+    """The whole-value edge of a returned/yielded value plus its decomposition."""
+    if expression is None or expression_location is None:
+        return []
+    return [
+        ValueFlowEdge(
+            source_expr=expression,
+            source_location=expression_location,
+            target_expr=target_expr,
+            target_location=target_location,
+            kind=kind,
+            containing_function_fqn=containing_function_fqn,
+            provenance=provenance,
+        ),
+        *_decomposed_value_edges(
+            expression,
+            source_location=expression_location,
+            target_expr=target_expr,
+            target_location=target_location,
+            component_kind=kind,
+            containing_function_fqn=containing_function_fqn,
+            provenance=provenance,
+        ),
+    ]
+
+
+def _decomposed_value_edges(
+    value_expression: str,
+    *,
+    source_location: SourceSpan,
+    target_expr: str,
+    target_location: SourceSpan,
+    component_kind: FlowKind,
+    containing_function_fqn: str | None,
+    provenance: ExtractionProvenance,
+) -> list[ValueFlowEdge]:
+    """Component (*component_kind*) and derived-operand (TRANSFORM_INPUT) edges."""
+    edges = [
+        ValueFlowEdge(
+            source_expr=element_expr,
+            source_location=source_location,
+            target_expr=target_expr,
+            target_location=target_location,
+            kind=component_kind,
+            containing_function_fqn=containing_function_fqn,
+            provenance=provenance,
+        )
+        for element_expr in _expression_component_sources(value_expression)
+    ]
+    edges.extend(
+        ValueFlowEdge(
+            source_expr=operand_expr,
+            source_location=source_location,
+            target_expr=target_expr,
+            target_location=target_location,
+            kind=FlowKind.TRANSFORM_INPUT,
+            containing_function_fqn=containing_function_fqn,
+            provenance=provenance,
+        )
+        for operand_expr in _derived_operand_sources(value_expression)
+    )
+    return edges
+
+
+def _branch_test_edges(test: BranchTest, provenance: ExtractionProvenance) -> list[ValueFlowEdge]:
+    """Edges feeding each operand node of a branch test (see step 9).
+
+    An operand node is spelled exactly as Layer 2 spells a condition operand
+    (``ast.unparse`` of the operand), so a condition's ``left``/``right``
+    handle *is* this node.  Each operand is fed by its derived operands, and a
+    value-producing operand also flows into the test (target ``"if"``), which
+    gives a call whose result is the whole test (``if helper():``) a
+    caller-side node that L2 return stitching can target.
+    """
+    try:
+        expression = cst.parse_expression(test.expression)
+    except cst.ParserSyntaxError:
+        return []
+
+    edges: list[ValueFlowEdge] = []
+    for operand in _branch_test_operands(expression):
+        rendered = _render_expression(operand)
+        spelled = _python_spelling(rendered)
+        if spelled is None:
+            continue
+        edges.extend(
+            ValueFlowEdge(
+                source_expr=source_expr,
+                source_location=test.location,
+                target_expr=spelled,
+                target_location=test.location,
+                kind=FlowKind.TRANSFORM_INPUT,
+                containing_function_fqn=test.containing_function_fqn,
+                provenance=provenance,
+            )
+            for source_expr in _derived_operand_sources(rendered)
+        )
+        if isinstance(operand, cst.Call):
+            edges.append(
+                ValueFlowEdge(
+                    source_expr=spelled,
+                    source_location=test.location,
+                    target_expr="if",
+                    target_location=test.location,
+                    kind=FlowKind.TRANSFORM_INPUT,
+                    containing_function_fqn=test.containing_function_fqn,
+                    provenance=provenance,
+                )
+            )
+    return edges
+
+
+def _branch_test_operands(expression: cst.BaseExpression) -> list[cst.BaseExpression]:
+    """The value operands of a branch test, mirroring L2's condition classifier."""
+    if isinstance(expression, cst.BooleanOperation):
+        return [
+            *_branch_test_operands(expression.left),
+            *_branch_test_operands(expression.right),
+        ]
+    if isinstance(expression, cst.UnaryOperation) and isinstance(expression.operator, cst.Not):
+        return _branch_test_operands(expression.expression)
+    if isinstance(expression, cst.Comparison):
+        return [expression.left, *(target.comparator for target in expression.comparisons)]
+    if isinstance(expression, (cst.Name, cst.Attribute, cst.Subscript, cst.Call)):
+        if isinstance(expression, cst.Name) and expression.value in _LITERAL_NAMES:
+            return []
+        return [expression]
+    return []
+
+
+def _python_spelling(expression: str) -> str | None:
+    """Canonical ``ast.unparse`` spelling, the form L2 condition operands use."""
+    try:
+        return ast.unparse(ast.parse(expression.strip(), mode="eval").body)
+    except SyntaxError:
+        return None
+
+
+def branch_tests_from_cfgs(
+    cfgs: Mapping[str, tuple[tuple[CFGBlock, ...], object, object]],
+) -> tuple[BranchTest, ...]:
+    """Collect the branch-test expressions of every function CFG."""
+    return tuple(
+        BranchTest(
+            expression=block.condition_expr,
+            location=block.condition_location,
+            containing_function_fqn=fqn,
+        )
+        for fqn, (blocks, _edges, _regions) in sorted(cfgs.items())
+        for block in blocks
+        if block.condition_expr is not None and block.condition_location is not None
+    )
 
 
 def _render_expression(expression: cst.CSTNode) -> str:

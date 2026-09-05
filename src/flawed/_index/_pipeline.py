@@ -63,7 +63,7 @@ from flawed._index._types import (
     ExtractionError,
     ExtractionProvenance,
 )
-from flawed._index._valueflow import extract_value_flow
+from flawed._index._valueflow import branch_tests_from_cfgs, extract_value_flow
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -86,7 +86,7 @@ if TYPE_CHECKING:
         tuple[tuple[CFGBlock, ...], tuple[CFGEdge, ...], tuple[TryExceptRegion, ...]],
     ]
 
-_PIPELINE_VERSION = "0.6.0"  # AST-only L1
+_PIPELINE_VERSION = "0.6.2"  # AST-only L1; derived operands, branch tests, receivers, unpacking
 
 #: Explicit L1 index schema version, DECOUPLED from the package version
 #: (FLAW-344).  The cache-validity gate keys on this constant plus the
@@ -105,7 +105,7 @@ _PIPELINE_VERSION = "0.6.0"  # AST-only L1
 #: change is accompanied by a fingerprint move or an explicit schema decision,
 #: preserving the FLAW-198/207 anti-silent-FN guarantee that the byte-hash used
 #: to provide.
-L1_SCHEMA_VERSION = "1"
+L1_SCHEMA_VERSION = "5"
 _WRITTEN_NORMALIZED_ARTIFACTS = (
     ("functions.jsonl", "Function and method definitions."),
     ("classes.jsonl", "Class definitions with currently available structural fields."),
@@ -939,6 +939,7 @@ def build_index(  # noqa: PLR0915
             comprehension_bindings=structural.comprehension_bindings,
             attribute_writes=attribute_writes,
             yields=structural.yields,
+            branch_tests=branch_tests_from_cfgs(cfgs),
         )
         all_errors.extend(vf_errors)
         phase["assignment_count"] = len(structural.assignments)
@@ -1316,6 +1317,7 @@ def incremental_build(  # noqa: PLR0915
             comprehension_bindings=structural.comprehension_bindings,
             attribute_writes=attribute_writes,
             yields=structural.yields,
+            branch_tests=branch_tests_from_cfgs(cfgs),
         )
         all_errors.extend(vf_errors)
         merged_vf_edges = cached_vf_edges + fresh_vf_edges
