@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from flawed._index._graphs import ValueFlowGraph
@@ -23,7 +24,8 @@ from flawed._semantic._collections import (
 )
 from flawed._semantic._conversion_utils import dedupe_domain as _dedupe_domain
 from flawed._semantic._expr_cache import parse_expression as _parse_expression
-from flawed._semantic._flow_tracer import IntraFunctionFlowTracer
+from flawed._semantic._flow_index import PROPAGATOR_PRODUCER
+from flawed._semantic._flow_tracer import IntraFunctionFlowTracer, _looks_like_call_result
 from flawed._semantic._provider_engine import (
     ProviderEngineResult,
     ProviderPhase,
@@ -40,8 +42,10 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from flawed._index import CodeIndex
+    from flawed._index._bindings import NameScopes
     from flawed._index._graphs import CallGraph
     from flawed._index._types import FunctionRecord
+    from flawed._semantic._flag_branches import ConstantArgumentPruning
     from flawed._semantic._flow_propagation import (
         FlowPropagationEdge,
     )
@@ -58,6 +62,7 @@ class _SemanticFlowEngine:
     __slots__ = (
         "_derived_from_trace_cache",
         "_edges_by_file_line",
+        "_edges_by_source_line",
         "_input_reads",
         "_preservation_gap_cache",
         "_sink_expression_cache",
@@ -76,10 +81,15 @@ class _SemanticFlowEngine:
         functions: ConcreteFunctionCollection,
         routes: ConcreteRouteCollection,
         flow_propagators: tuple[FlowPropagationEdge, ...] = (),
+        pruning: ConstantArgumentPruning | None = None,
+        scopes: NameScopes | None = None,
     ) -> None:
         value_flow = _with_flow_propagators(value_flow, flow_propagators)
         self._edges_by_file_line = _index_value_flow_edges_by_line(value_flow.edges)
-        self._target_expr_keys = _index_target_expr_keys(value_flow.edges)
+        self._edges_by_source_line = _index_edges_by_source_lines(value_flow.edges)
+        self._target_expr_keys = _index_target_expr_keys(
+            value_flow.edges, call_graph, self._edges_by_file_line
+        )
         self._source_expression_cache: dict[tuple[str, int, str], tuple[str, ...]] = {}
         self._sink_expression_cache: dict[tuple[str, int, str, bool], tuple[str, ...]] = {}
         self._trace_cache: dict[
@@ -99,6 +109,8 @@ class _SemanticFlowEngine:
             value_flow,
             call_graph=call_graph,
             functions=function_records,
+            pruning=pruning,
+            scopes=scopes,
         )
         self._input_reads = _collect_input_reads(functions, routes)
         self._attach_context(functions, routes)
@@ -111,6 +123,16 @@ class _SemanticFlowEngine:
         affects a trace result.
         """
         return self._tracer.flow_query_stats
+
+    @property
+    def flow_edge_set_stats(self) -> tuple[int, int, int]:
+        """``(builds, hits, index_builds)`` of the stitched-edge-set memo.
+
+        ``builds`` counts interprocedural edge sets stitched, ``hits`` the
+        queries served from the memo, ``index_builds`` the flow indexes built
+        over them.  Pure observation, like :attr:`flow_query_stats`.
+        """
+        return self._tracer.edge_set_stats
 
     def trace(self, source: ValueHandle, sink: ValueHandle) -> FlowTrace:
         """Trace between two handles, conservatively returning unreachable."""
@@ -164,6 +186,8 @@ class _SemanticFlowEngine:
         source_span = _span_from_location(source.location)
         sink_span = _span_from_location(sink.location)
         gaps: list[AnalysisGap] = []
+        # A proven negative only when every attempt was ruled out by pruning.
+        ruled_out: list[tuple[Location, ...]] = []
         for source_expr in self._source_expressions(source):
             for sink_expr in self._sink_expressions(sink):
                 trace = self._tracer.trace_one_hop(
@@ -177,6 +201,7 @@ class _SemanticFlowEngine:
                 if trace.reachable:
                     return trace
                 gaps.extend(trace.gaps)
+                ruled_out.append(trace.ruled_out_by)
 
         # Escalate to multi-hop when one-hop fails across different functions.
         if source_fqn != sink_fqn:
@@ -193,8 +218,19 @@ class _SemanticFlowEngine:
                     if trace.reachable:
                         return trace
                     gaps.extend(trace.gaps)
+                    ruled_out.append(trace.ruled_out_by)
 
-        return _unreachable_trace(source, sink, gaps=dedupe_gaps(tuple(gaps)))
+        proven = all(ruled_out) and bool(ruled_out)
+        return FlowTrace(
+            source=source,
+            sink=sink,
+            steps=(),
+            reachable=False,
+            gaps=dedupe_gaps(tuple(gaps)),
+            ruled_out_by=tuple(dict.fromkeys(loc for locs in ruled_out for loc in locs))
+            if proven
+            else (),
+        )
 
     def trace_locations(self, source: Location, sink: Location) -> FlowTrace:
         """Trace by locations, inferring source/sink expressions from L1 edges."""
@@ -431,17 +467,39 @@ class _SemanticFlowEngine:
         return tuple(sorted(source_fqns & sink_fqns))
 
     def _source_expressions(self, handle: ValueHandle) -> tuple[str, ...]:
+        """Graph nodes on *handle*'s line where a trace of *handle*'s value may start.
+
+        Only nodes downstream of the value qualify.  The value's own operands (the
+        receiver ``request.cookies`` of ``request.cookies.get("uuid")``, an argument)
+        and whatever feeds only them (a proxy's resolved type) are upstream: the graph
+        joins nodes by name, so starting there would credit the value with every other
+        use of its receiver, and sibling reads of one receiver would reach each other.
+        When the graph has a node for the value on its line (as an edge source or
+        target, in L1's spelling), the trace starts there and at the same-line
+        expressions computed from it; otherwise see :func:`_unplaced_value_candidates`.
+        An edge's source is on every line its span covers: L1 starts the edges of a
+        multi-line statement (``x = f(\n read\n)``) at the statement's first line.
+        """
         key = _expression_cache_key(handle)
         cached = self._source_expression_cache.get(key)
         if cached is not None:
             return cached
 
-        expressions = [handle.expression]
-        for edge in self._edges_at(handle.location):
-            if _same_line(edge.source_location, handle.location):
-                expressions.append(edge.source_expr)
-            if _same_line(edge.target_location, handle.location):
-                expressions.append(edge.target_expr)
+        here = handle.location
+        sources = list(self._edges_by_source_line.get((here.file, here.line), ()))
+        targets = [edge for edge in self._edges_at(here) if _same_line(edge.target_location, here)]
+        own = _expression_form(handle.expression)
+        nodes = [
+            *(e.source_expr for e in sources if own and _expression_form(e.source_expr) == own),
+            *(e.target_expr for e in targets if own and _expression_form(e.target_expr) == own),
+        ]
+        if own and nodes:
+            expressions = [
+                *nodes,
+                *(e.source_expr for e in sources if own in _operand_forms(e.source_expr)),
+            ]
+        else:
+            expressions = _unplaced_value_candidates(handle.expression, sources, targets)
         result = _dedupe_strings(expressions)
         self._source_expression_cache[key] = result
         return result
@@ -492,13 +550,25 @@ def _flow_propagator_to_value_flow_edge(edge: FlowPropagationEdge) -> ValueFlowE
         kind=FlowKind.ALIAS,
         containing_function_fqn=edge.containing_function_fqn,
         provenance=ExtractionProvenance(
-            producer="semantic_flow_propagator",
+            producer=PROPAGATOR_PRODUCER,
             producer_version="1",
             artifact=edge.provider_id,
         ),
         callsite_callee_fqn=edge.canonical_fqn,
         callsite_expr=edge.observed_fqn,
     )
+
+
+def _index_edges_by_source_lines(
+    edges: tuple[ValueFlowEdge, ...],
+) -> dict[tuple[str, int], tuple[ValueFlowEdge, ...]]:
+    """Edges by every line their *source* span covers (a multi-line value is on each)."""
+    grouped: dict[tuple[str, int], list[ValueFlowEdge]] = defaultdict(list)
+    for edge in edges:
+        span = edge.source_location
+        for line in range(span.line, max(span.line, span.end_line or span.line) + 1):
+            grouped[(span.file, line)].append(edge)
+    return {key: tuple(bucket) for key, bucket in grouped.items()}
 
 
 def _index_value_flow_edges_by_line(
@@ -516,6 +586,8 @@ def _index_value_flow_edges_by_line(
 
 def _index_target_expr_keys(
     edges: tuple[ValueFlowEdge, ...],
+    call_graph: CallGraph | None = None,
+    edges_by_file_line: Mapping[tuple[str, int], tuple[ValueFlowEdge, ...]] | None = None,
 ) -> frozenset[str]:
     """Index every expression that appears as a value-flow edge *target*.
 
@@ -528,8 +600,22 @@ def _index_target_expr_keys(
     over-inclusive (a name that is a target in one function is treated as
     connected everywhere): that only ever causes the full check to run, never a
     wrongful skip, keeping :meth:`_SemanticFlowEngine.derived_from` byte-identical.
+
+    A call-result expression is also a flow target even when no L1 edge targets
+    it: the tracer stitches each resolved callee's return into the caller-side
+    expressions that look like that call's result (``if helper():`` is fed by
+    ``helper``'s return).  Those expressions are added so the prefilter never
+    skips a trace the tracer's return bridge could complete.
     """
-    return frozenset(edge.target_expr for edge in edges)
+    keys = {edge.target_expr for edge in edges}
+    if call_graph is not None and edges_by_file_line is not None:
+        for call in call_graph.edges:
+            if call.callee_fqn is None or not call.call_expression:
+                continue
+            for edge in edges_by_file_line.get((call.location.file, call.location.line), ()):
+                if _looks_like_call_result(edge.source_expr, call.call_expression):
+                    keys.add(edge.source_expr)
+    return frozenset(keys)
 
 
 def _expression_cache_key(handle: ValueHandle) -> tuple[str, int, str]:
@@ -676,6 +762,62 @@ def _preserved_target_definition_location(trace: FlowTrace) -> object | None:
 
 def _dedupe_strings(expressions: list[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(expr for expr in expressions if expr))
+
+
+@lru_cache(maxsize=16384)
+def _expression_form(expression: str) -> str | None:
+    """Spelling-independent form of *expression* (quotes, spacing), ``None`` if unparsable."""
+    tree = _parse_expression(expression)
+    return None if tree is None else ast.dump(tree.body)
+
+
+@lru_cache(maxsize=16384)
+def _operand_forms(expression: str) -> frozenset[str]:
+    """Forms of the proper sub-expressions *expression* is computed from."""
+    tree = _parse_expression(expression)
+    if tree is None:
+        return frozenset()
+    return frozenset(
+        ast.dump(node)
+        for node in ast.walk(tree.body)
+        if node is not tree.body and isinstance(node, ast.expr)
+    )
+
+
+def _unplaced_value_candidates(
+    expression: str,
+    sources: list[ValueFlowEdge],
+    targets: list[ValueFlowEdge],
+) -> list[str]:
+    """Trace starts for a value the graph has no node for on its line.
+
+    The value may be any of the line's expressions, except its own operands, the
+    sources that feed only the value or its operands, and a provider proxy's
+    resolved type (which feeds an attribute, and is computed from nothing here).
+    """
+    own = _expression_form(expression)
+    operands = _operand_forms(expression)
+    upstream = operands | ({own} if own else set())
+    feeds_value: dict[str, bool] = {}
+    for edge in sources:
+        feeds_value[edge.source_expr] = feeds_value.get(edge.source_expr, True) and (
+            _expression_form(edge.target_expr) in upstream
+        )
+    return [
+        expression,
+        *(
+            edge.source_expr
+            for edge in sources
+            if not feeds_value[edge.source_expr]
+            and edge.provenance.producer != PROPAGATOR_PRODUCER
+            and _expression_form(edge.source_expr) not in operands
+        ),
+        *(
+            edge.target_expr
+            for edge in targets
+            if _expression_form(edge.target_expr) not in operands
+        ),
+    ]
 
 
 def _embedded_value_names(expression: str) -> tuple[str, ...]:

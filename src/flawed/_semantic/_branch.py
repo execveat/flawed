@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING, cast
 
 from flawed._semantic._budget import budgeted
@@ -14,12 +15,14 @@ from flawed._semantic._conversion_utils import location as _location
 from flawed._semantic._expr_cache import parse_expression as _parse_expression
 from flawed._semantic._scope import ConcreteCodeScope, dedupe_gaps
 from flawed.core import AnalysisGap, GapKind
+from flawed.effects import Mutation, Response
 from flawed.route import HttpMethod
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from flawed._index import CodeIndex
+    from flawed._index._types import SourceSpan
     from flawed.calls import CallSite
     from flawed.conditions import Condition
     from flawed.core import Location
@@ -30,6 +33,17 @@ if TYPE_CHECKING:
     from flawed.route import Route
     from flawed.sinks import TaintSink
     from flawed.validation import ValidatedValue
+
+
+class RequestExit(Enum):
+    """What returning from a function does to the request (provider knowledge)."""
+
+    HANDLER = "handler"
+    """A route handler: any return (or raise) ends the request with its response."""
+
+    NONE_CONTINUES = "none_continues"
+    """A lifecycle hook whose ``None`` return continues the request (e.g. a
+    ``before_request``); any other return value ends it."""
 
 
 @dataclass(frozen=True)
@@ -58,8 +72,15 @@ def attach_condition_branch_scopes(
     conditions_by_function: dict[str, list[Condition]],
     call_sites_by_caller: dict[str, list[CallSite]],
     callee_graph: dict[str, set[str]],
+    request_exits: Mapping[str, RequestExit] | None = None,
 ) -> tuple[AnalysisGap, ...]:
-    """Populate ``Condition.true_branch`` / ``false_branch`` CFG scopes."""
+    """Populate ``Condition.true_branch`` / ``false_branch`` CFG scopes.
+
+    With *request_exits* (route handlers and ``None``-continuing hooks), also
+    record per arm whether the request runs on past it
+    (:meth:`~flawed.conditions.Condition.continues_after`); functions absent from
+    the mapping are helpers, whose returns continue in the caller.
+    """
     context = _BranchContext(
         idx=idx,
         functions_by_fqn=functions_by_fqn,
@@ -101,9 +122,105 @@ def attach_condition_branch_scopes(
             )
             object.__setattr__(condition, "_true_branch", true_scope)
             object.__setattr__(condition, "_false_branch", false_scope)
+            exit_kind = (request_exits or {}).get(fqn)
+            if exit_kind is not None and "_continues" in getattr(
+                type(condition), "__dataclass_fields__", {}
+            ):
+                continues = (
+                    _arm_continues(
+                        condition, True, exit_kind, cfg_view, true_scope, false_scope, idx
+                    ),
+                    _arm_continues(
+                        condition, False, exit_kind, cfg_view, false_scope, true_scope, idx
+                    ),
+                )
+                object.__setattr__(condition, "_continues", continues)
             gaps.extend(true_gaps)
             gaps.extend(false_gaps)
     return dedupe_gaps(tuple(gaps))
+
+
+def _arm_continues(
+    condition: Condition,
+    direction: bool,
+    exit_kind: RequestExit,
+    cfg_view: ControlFlowView,
+    arm: ConcreteCodeScope,
+    other: ConcreteCodeScope,
+    idx: CodeIndex,
+) -> bool:
+    """Whether the request runs on past one arm; ``False`` only when proven to end."""
+    shared = {(effect.location, effect.expression) for effect in other.effects()}
+    if any(
+        (effect.location, effect.expression) not in shared
+        for effect in arm.effects(Mutation.persistent())
+    ):
+        return True  # the arm itself changes state
+    block_ids = cfg_view.branch_arm_block_ids(condition.location, direction=direction)
+    exits = cfg_view.exits(block_ids) if block_ids else ()
+    if not exits:
+        return True  # an empty arm falls straight through (or no CFG: cannot tell)
+    responses = {
+        (effect.location.file, effect.location.line, _normalized(effect.expression))
+        for effect in arm.effects(Response.write())
+    }
+    for label, statement in exits:
+        if label == "raise":
+            continue
+        if label == "return" and exit_kind is RequestExit.HANDLER:
+            continue
+        if label == "implicit_return" and exit_kind is RequestExit.HANDLER:
+            continue
+        if label == "return" and _returns_response(idx, statement, responses):
+            continue  # a hook return that is provably not None is the response
+        return True  # falls through, loops on, or may return None from the hook
+    return False
+
+
+def _returns_response(
+    idx: CodeIndex,
+    statement: SourceSpan | None,
+    responses: set[tuple[str, int, str]],
+) -> bool:
+    """True only when *statement* returns a value that is provably not ``None``.
+
+    A non-``None`` literal, a container display or f-string, or a call the
+    providers model as building the response (a ``RESPONSE_WRITE`` effect on
+    that line: ``redirect(...)``, ``jsonify(...)``).  Anything else -- a
+    helper's result, an attribute, a conditional -- may be ``None`` and so may
+    continue the request.
+    """
+    if statement is None:
+        return False
+    try:
+        module = ast.parse(idx.source(statement).strip())
+    except SyntaxError:
+        return False
+    returned = next((node for node in ast.walk(module) if isinstance(node, ast.Return)), None)
+    value = returned.value if returned is not None else None
+    if isinstance(value, ast.Constant):
+        return value.value is not None
+    if isinstance(value, ast.Tuple | ast.List | ast.Dict | ast.Set | ast.JoinedStr):
+        return True
+    # The returned call itself must build the response (not merely a call
+    # nested in its arguments: ``return api_auth(jsonify(...))``).
+    return (
+        isinstance(value, ast.Call)
+        and (
+            statement.file,
+            statement.line,
+            _normalized(ast.unparse(value)),
+        )
+        in responses
+    )
+
+
+def _normalized(expression: str) -> str:
+    """Formatting-independent spelling of an expression (falls back to the text)."""
+    try:
+        return ast.unparse(ast.parse(expression.strip(), mode="eval").body)
+    except SyntaxError:
+        return " ".join(expression.split())
 
 
 def build_method_branch_scopes(

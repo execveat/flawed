@@ -30,19 +30,23 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from flawed._index._bindings import UNKNOWN, UnknownScope
 from flawed._index._types import FlowKind, ValueFlowEdge
 from flawed._semantic._conversion_utils import location
+from flawed._semantic._flag_branches import ConstantArgumentPruning
+from flawed._semantic._flow_edge_cache import EdgeSetCache, StitchedEdgeSet
 from flawed._semantic._flow_index import FunctionFlowIndex
 from flawed._semantic._scope import dedupe_gaps
 from flawed.core import AnalysisGap, GapKind
 from flawed.flow import FlowStep, FlowTrace, ValueHandle
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
+    from flawed._index._bindings import NameScopes
     from flawed._index._graphs import CallGraph, ValueFlowGraph
     from flawed._index._types import (
         CallArgument,
@@ -51,6 +55,7 @@ if TYPE_CHECKING:
         Parameter,
         SourceSpan,
     )
+    from flawed.core import Location
 
 _FLOW_KIND_DESCRIPTIONS: dict[str, str] = {
     "assign": "assigned to",
@@ -96,8 +101,22 @@ class FlowQueryCounter:
 _MAX_HOP_DEPTH = 5
 """Maximum call-graph hops for multi-hop traversal."""
 
+_SCOPE_SEPARATOR = "\x1f"
+"""Joins a local's name to its function in stitched edge sets (never in source text)."""
+
+_SYNTHETIC_NODES = frozenset({"return", "yield", "if"})
+"""Per-function synthetic value-flow nodes (L1 return / yield / branch-test targets)."""
+
 _MULTI_HOP_TIMEOUT_S = 2.0
 """Wall-clock timeout in seconds for multi-hop traversal."""
+
+_EDGE_SET_CACHE_BUDGET = 250_000
+"""Most value-flow edges the stitched-edge-set memo keeps (``0`` disables it).
+
+The budget counts stitched edges only, not their index.  A stitched edge tuple plus its
+``FunctionFlowIndex`` retained about 0.28 KB per edge (tracemalloc, 3,000 edges with
+realistic expressions), so the default bounds the memo to roughly 75 MB.  A set larger
+than the budget is stitched per query, exactly as before the memo."""
 
 
 class IntraFunctionFlowTracer:
@@ -110,15 +129,23 @@ class IntraFunctionFlowTracer:
     """
 
     __slots__ = (
+        "_approximate_scopes",
         "_call_graph",
+        "_calls_by_callee",
         "_calls_by_pair",
         "_counter",
+        "_edge_sets",
         "_edges_by_fn",
         "_fn_index_cache",
         "_functions_by_fqn",
         "_intra_trace_cache",
+        "_owner_cache",
+        "_pruning",
+        "_reachable_cache",
         "_same_fn_one_hop_cache",
         "_same_fn_one_hop_index_cache",
+        "_scoped_edges_cache",
+        "_scopes",
         "_vfg",
     )
 
@@ -129,9 +156,18 @@ class IntraFunctionFlowTracer:
         call_graph: CallGraph | None = None,
         functions: tuple[FunctionRecord, ...] = (),
         counter: FlowQueryCounter | None = None,
+        pruning: ConstantArgumentPruning | None = None,
+        scopes: NameScopes | None = None,
+        edge_set_budget: int | None = None,
     ) -> None:
         self._vfg = vfg
+        # Python's static name scoping, read from source, so a stitched edge set
+        # links a name across frames exactly when it is one variable (FLAW-437).
+        self._scopes = scopes
         self._call_graph = call_graph
+        # Callee lines a call provably cannot execute under its literal flag
+        # arguments (FLAW-433); stitched calls leave those lines' edges out.
+        self._pruning = pruning if pruning is not None else ConstantArgumentPruning()
         # Scan-scoped flow-query telemetry (FLAW-194). Defaults to a private
         # counter so standalone construction (tests) works unchanged; the
         # per-scan engine passes its shared instance so the detector loop can
@@ -165,6 +201,17 @@ class IntraFunctionFlowTracer:
         # number so the bridge-edge ordering — which is BFS-significant — is
         # byte-for-byte identical to the old full-scan implementation.
         self._calls_by_pair: dict[tuple[str, str], list[tuple[int, CallEdge]]] | None = None
+        # The same pairs grouped by callee, in the same order, for
+        # ``_calls_ruling_out`` (filled together with ``_calls_by_pair``).
+        self._calls_by_callee: dict[str, list[tuple[str, list[tuple[int, CallEdge]]]]] = {}
+        self._reachable_cache: dict[tuple[str, int], frozenset[str]] = {}
+        # Function-scoped node names for stitched multi-function edge sets
+        # (see ``_scoped``): memoized per function, the inputs are immutable.
+        self._owner_cache: dict[tuple[str, str], str | None] = {}
+        # Functions whose scoping the source could not decide, so ``_owner`` used
+        # the lexical approximation: every stitched set touching one carries a gap.
+        self._approximate_scopes: set[str] = set()
+        self._scoped_edges_cache: dict[str, tuple[ValueFlowEdge, ...]] = {}
         # Same-function one-hop caches (FLAW-283).  When ``source_fn == sink_fn``
         # the one-hop edge set (``_same_function_one_hop_edges``) and the
         # ``FunctionFlowIndex`` over it are pure functions of ``fn_fqn`` plus the
@@ -178,11 +225,23 @@ class IntraFunctionFlowTracer:
             str, tuple[tuple[ValueFlowEdge, ...], tuple[AnalysisGap, ...], bool]
         ] = {}
         self._same_fn_one_hop_index_cache: dict[str, FunctionFlowIndex] = {}
+        # Stitched interprocedural edge sets and their indexes, memoized per
+        # function pair (see ``_flow_edge_cache``).  Owned by this tracer, so a
+        # set never outlives or crosses the graphs it was stitched from.
+        self._edge_sets = EdgeSetCache(
+            _EDGE_SET_CACHE_BUDGET if edge_set_budget is None else edge_set_budget
+        )
 
     @property
     def flow_query_stats(self) -> tuple[int, int]:
         """``(flow_query_count, bfs_count)`` snapshot for telemetry (FLAW-194)."""
         return (self._counter.flow_query_count, self._counter.bfs_count)
+
+    @property
+    def edge_set_stats(self) -> tuple[int, int, int]:
+        """``(builds, hits, index_builds)`` of the stitched-edge-set memo (observation only)."""
+        cache = self._edge_sets
+        return (cache.builds, cache.hits, cache.index_builds)
 
     def _function_index(self, fn_fqn: str | None) -> FunctionFlowIndex:
         """Return the cached per-function flow index, building it on first use."""
@@ -393,73 +452,105 @@ class IntraFunctionFlowTracer:
                 ),
             )
 
-        # The same-function branch returns immutable (cached) gaps; the
-        # interprocedural branch returns a freshly-built list — both are consumed
-        # uniformly via ``tuple(bridge_gaps)`` below.
-        bridge_gaps: Sequence[AnalysisGap]
         same_function = source_fn_fqn == sink_fn_fqn
+        stitched: StitchedEdgeSet | None = None
+        edges: tuple[ValueFlowEdge, ...] = ()
         if same_function:
             edges, bridge_gaps, has_direct_call = self._same_function_one_hop_edges(
                 fn_fqn=source_fn_fqn,
             )
+            gaps = dedupe_gaps(tuple(bridge_gaps))
         else:
-            edges, bridge_gaps, has_direct_call = self._one_hop_edges(
-                source_fn_fqn=source_fn_fqn,
-                sink_fn_fqn=sink_fn_fqn,
-            )
+            # The interprocedural set -- synthetic bridges included -- is a pure
+            # function of the function pair, so it and its index are shared by
+            # every query between the two functions (``_flow_edge_cache``).
+            stitched = self._one_hop_edge_set(source_fn_fqn, sink_fn_fqn)
+            has_direct_call = stitched.has_direct_call
+            gaps = stitched.gaps
 
         path = None
-        gaps = dedupe_gaps(tuple(bridge_gaps))
         if has_direct_call:
-            if same_function:
+            if stitched is None:
                 # The same-function edge set is a pure function of ``fn_fqn``, so
                 # its index is cached and reused across queries (FLAW-283).
                 index = self._same_function_one_hop_index(source_fn_fqn, edges)
             else:
-                # Interprocedural edge sets are stitched per query (they include
-                # synthetic bridge edges) and so cannot be cached by function, but
-                # a transient index still avoids rescanning the edge list twice.
-                index = FunctionFlowIndex(edges)
+                index = self._edge_sets.index_of(stitched)
+            scoped_source = self._scoped(source_expr, source_fn_fqn)
+            scoped_sink = self._scoped(sink_expr, sink_fn_fqn)
+            gaps = dedupe_gaps((*gaps, *self._scope_gaps((source_fn_fqn, sink_fn_fqn))))
             missing_node_gap = _missing_node_gap(
                 index,
                 source_location=source_location,
-                source_expr=source_expr,
+                source_expr=scoped_source,
                 sink_location=sink_location,
-                sink_expr=sink_expr,
+                sink_expr=scoped_sink,
                 fn_fqn=f"{source_fn_fqn}->{sink_fn_fqn}",
                 exact_source=exact_source,
             )
             if missing_node_gap is not None:
+                # A source line the sink's calls provably never execute is a
+                # proven "no flow", not an analysis gap (FLAW-433).
+                ruling_calls = (
+                    ()
+                    if same_function
+                    else self.calls_skipping_line(
+                        source_fn_fqn=source_fn_fqn,
+                        sink_fn_fqn=sink_fn_fqn,
+                        line=source_location.line,
+                    )
+                )
                 return FlowTrace(
                     source=source_handle,
                     sink=sink_handle,
                     steps=(),
                     reachable=False,
-                    gaps=gaps or (missing_node_gap,),
+                    # ... but the gaps the stitch itself hit stay honest.
+                    gaps=gaps if ruling_calls else (gaps or (missing_node_gap,)),
+                    ruled_out_by=tuple(location(call.location) for call in ruling_calls),
                 )
 
             self._counter.bfs_count += 1  # FLAW-194: a real BFS traversal follows
             path = index.bfs_path(
                 source_location=source_location,
-                source_expr=source_expr,
+                source_expr=scoped_source,
                 sink_location=sink_location,
-                sink_expr=sink_expr,
+                sink_expr=scoped_sink,
                 exact_source=exact_source,
             )
         if path is None:
+            ruling_calls = (
+                ()
+                if same_function
+                else self.calls_skipping_line(
+                    source_fn_fqn=source_fn_fqn,
+                    sink_fn_fqn=sink_fn_fqn,
+                    line=source_location.line,
+                )
+            )
             return FlowTrace(
                 source=source_handle,
                 sink=sink_handle,
                 steps=(),
                 reachable=False,
                 gaps=gaps,
+                ruled_out_by=tuple(location(call.location) for call in ruling_calls),
             )
 
+        # A found path through approximated scoping may be an invented link, so the
+        # scope gaps of the functions the edge set spans stay on the result.
+        spanned = (
+            {source_fn_fqn}
+            | {call.callee_fqn for call in self._call_graph.edges_from(source_fn_fqn)}
+            if same_function
+            else {source_fn_fqn, sink_fn_fqn}
+        )
         return FlowTrace(
             source=source_handle,
             sink=sink_handle,
             steps=_path_to_steps(path),
             reachable=True,
+            gaps=tuple(self._scope_gaps(fqn for fqn in spanned if fqn is not None)),
         )
 
     def trace_multi_hop(
@@ -514,12 +605,20 @@ class IntraFunctionFlowTracer:
                 ),
             )
 
-        # Fast reachability check before expensive path expansion.
-        reachable_fqns = self._call_graph.reachable_from(
-            source_fn_fqn,
-            max_depth=max_hops,
-        )
-        if sink_fn_fqn not in reachable_fqns:
+        # Fast reachability check before expensive path expansion.  A value
+        # travels *down* the call graph through arguments and back *up* through
+        # returns, so the sink is reachable either when the sink function is a
+        # (transitive) callee of the source function, or -- the returned-value
+        # shape, ``if helper():`` over ``helper -> extract -> request.args`` --
+        # when the source function is a (transitive) callee of the sink
+        # function.  In the second case the expansion is rooted at the sink
+        # function: its callee closure contains the source function and every
+        # return->call-result bridge on the way up.
+        if sink_fn_fqn in self._reachable_callees(source_fn_fqn, max_hops):
+            root_fqn, other_fqn = source_fn_fqn, sink_fn_fqn
+        elif source_fn_fqn in self._reachable_callees(sink_fn_fqn, max_hops):
+            root_fqn, other_fqn = sink_fn_fqn, source_fn_fqn
+        else:
             return FlowTrace(
                 source=source_handle,
                 sink=sink_handle,
@@ -534,13 +633,33 @@ class IntraFunctionFlowTracer:
                 ),
             )
 
-        edges, gaps = self._multi_hop_edges(
-            source_fn_fqn=source_fn_fqn,
-            sink_fn_fqn=sink_fn_fqn,
+        # The stitched set (and its index) depends on the function pair, not on
+        # which expressions are asked about, so every query between the pair
+        # shares it (``_flow_edge_cache``); ``gaps`` arrive already deduplicated.
+        stitched = self._multi_hop_edge_set(
+            source_fn_fqn=root_fqn,
+            sink_fn_fqn=other_fqn,
             source_location=source_location,
             max_hops=max_hops,
             timeout=timeout,
         )
+        edges, gaps, other_dead = stitched.edges, stitched.gaps, stitched.other_dead
+        if other_fqn == source_fn_fqn and source_location.line in other_dead:
+            # Every resolved call reaching the source function skips the source
+            # line under its literal flags (FLAW-433).  Unresolved calls and a
+            # timeout may still reach it another way, so their gaps are kept.
+            return FlowTrace(
+                source=source_handle,
+                sink=sink_handle,
+                steps=(),
+                reachable=False,
+                gaps=gaps,
+                ruled_out_by=self._calls_ruling_out(
+                    source_fn_fqn,
+                    source_location.line,
+                    callers=self._reachable_callees(root_fqn, max_hops) | {root_fqn},
+                ),
+            )
 
         if not edges:
             return FlowTrace(
@@ -548,7 +667,7 @@ class IntraFunctionFlowTracer:
                 sink=sink_handle,
                 steps=(),
                 reachable=False,
-                gaps=dedupe_gaps(tuple(gaps))
+                gaps=gaps
                 or (
                     _gap(
                         "no value-flow edges found along multi-hop path",
@@ -558,12 +677,15 @@ class IntraFunctionFlowTracer:
                 ),
             )
 
+        scoped_source = self._scoped(source_expr, source_fn_fqn)
+        scoped_sink = self._scoped(sink_expr, sink_fn_fqn)
+        gaps = dedupe_gaps((*gaps, *self._scope_gaps((source_fn_fqn, sink_fn_fqn))))
         self._counter.bfs_count += 1  # FLAW-194: a real BFS traversal follows
-        path = FunctionFlowIndex(edges).bfs_path(
+        path = self._edge_sets.index_of(stitched).bfs_path(
             source_location=source_location,
-            source_expr=source_expr,
+            source_expr=scoped_source,
             sink_location=sink_location,
-            sink_expr=sink_expr,
+            sink_expr=scoped_sink,
             exact_source=exact_source,
         )
 
@@ -573,7 +695,16 @@ class IntraFunctionFlowTracer:
                 sink=sink_handle,
                 steps=(),
                 reachable=False,
-                gaps=dedupe_gaps(tuple(gaps)),
+                gaps=gaps,
+                ruled_out_by=tuple(
+                    location(call.location)
+                    for call in self.calls_skipping_line(
+                        source_fn_fqn=source_fn_fqn,
+                        sink_fn_fqn=sink_fn_fqn,
+                        line=source_location.line,
+                    )
+                )
+                or self._calls_ruling_out(source_fn_fqn, source_location.line),
             )
 
         return FlowTrace(
@@ -581,10 +712,114 @@ class IntraFunctionFlowTracer:
             sink=sink_handle,
             steps=_path_to_steps(path),
             reachable=True,
-            gaps=dedupe_gaps(tuple(gaps)),
+            gaps=gaps,
         )
 
-    def _multi_hop_edges(
+    def _owner(self, fn_fqn: str, name: str) -> str | None:
+        """The function whose local *name* (used in *fn_fqn*) is; ``None`` for a global.
+
+        Python's static scoping from the function source (``global`` and
+        ``nonlocal`` declarations, closures) when it is readable; otherwise the
+        lexical approximation -- *fn_fqn*'s parameters and assigned names are
+        its locals -- and, when a :class:`NameScopes` was given but could not
+        read the source, the function is recorded so the traces through it
+        carry a gap (:meth:`_scope_gaps`).  A tracer built without scopes uses
+        the lexical model by construction.
+        """
+        key = (fn_fqn, name)
+        if key in self._owner_cache:
+            return self._owner_cache[key]
+        owner = self._scopes.owner(fn_fqn, name) if self._scopes is not None else UNKNOWN
+        if isinstance(owner, UnknownScope):
+            if self._scopes is not None:
+                # The source cannot decide this name's scope: the guess below may
+                # link or split frames wrongly, so the stitched sets say so.
+                self._approximate_scopes.add(fn_fqn)
+            owner = fn_fqn if name in self._edge_locals(fn_fqn) else None
+        self._owner_cache[key] = owner
+        return owner
+
+    def _scope_gaps(self, fn_fqns: Iterable[str]) -> list[AnalysisGap]:
+        """One gap per function in *fn_fqns* whose name scoping was approximated."""
+        gaps: list[AnalysisGap] = []
+        for fn_fqn in sorted(set(fn_fqns) & self._approximate_scopes):
+            record = self._functions_by_fqn.get(fn_fqn)
+            message = (
+                "its source (or an enclosing function's) is unreadable, so which names "
+                "are its locals was approximated "
+                "from the value-flow graph: a cross-function flow may be missed or invented"
+            )
+            gaps.append(
+                AnalysisGap(
+                    kind=GapKind.VALUE_FLOW_INCOMPLETE,
+                    message=f"{fn_fqn}: {message}",
+                    affected_file=record.file if record is not None else None,
+                    affected_function=fn_fqn,
+                    origin_phase="flow_tracing",
+                )
+            )
+        return gaps
+
+    def _edge_locals(self, fn_fqn: str) -> frozenset[str]:
+        """*fn_fqn*'s parameters and L1-assigned names (the no-source fallback)."""
+        record = self._functions_by_fqn.get(fn_fqn)
+        params = {param.name for param in record.params} if record is not None else set()
+        assigned = {
+            edge.target_expr
+            for edge in self._edges_by_fn.get(fn_fqn, ())
+            if edge.target_expr.isidentifier()
+        }
+        return frozenset(params | assigned)
+
+    def _scoped(self, expression: str, fn_fqn: str | None) -> str:
+        """*expression* as a node of *fn_fqn* when it names one of that function's locals.
+
+        Within one function, value-flow nodes link by name.  A stitched edge set
+        spans several functions, where two functions' locals called ``email``
+        (or their ``return`` nodes) are different values: linking them by name
+        invents flows (FLAW-437).  Locals are therefore qualified by their
+        function; argument and return bridges are the only links between
+        frames.  A name is qualified by the function it is a local *of* under
+        Python's scoping (see :meth:`_owner`): a ``nonlocal`` or closure read
+        shares its enclosing function's node, a ``global`` stays unqualified.
+        Non-name expressions (``g.user``, ``self.x``) stay shared, as before.
+        """
+        if fn_fqn is None:
+            return expression
+        if expression in _SYNTHETIC_NODES:
+            owner: str | None = fn_fqn
+        elif expression.isidentifier():
+            owner = self._owner(fn_fqn, expression)
+        else:
+            return expression
+        return expression if owner is None else f"{expression}{_SCOPE_SEPARATOR}{owner}"
+
+    def _scoped_fn_edges(self, fn_fqn: str) -> tuple[ValueFlowEdge, ...]:
+        """*fn_fqn*'s edges with its locals scoped (for stitched edge sets)."""
+        cached = self._scoped_edges_cache.get(fn_fqn)
+        if cached is None:
+            cached = tuple(
+                replace(
+                    edge,
+                    source_expr=self._scoped(edge.source_expr, fn_fqn),
+                    target_expr=self._scoped(edge.target_expr, fn_fqn),
+                )
+                for edge in self._edges_by_fn.get(fn_fqn, ())
+            )
+            self._scoped_edges_cache[fn_fqn] = cached
+        return cached
+
+    def _reachable_callees(self, fqn: str, max_hops: int) -> frozenset[str]:
+        """Memoized ``CallGraph.reachable_from`` (the call graph is immutable)."""
+        assert self._call_graph is not None
+        key = (fqn, max_hops)
+        cached = self._reachable_cache.get(key)
+        if cached is None:
+            cached = self._call_graph.reachable_from(fqn, max_depth=max_hops)
+            self._reachable_cache[key] = cached
+        return cached
+
+    def _multi_hop_edge_set(
         self,
         *,
         source_fn_fqn: str,
@@ -592,12 +827,66 @@ class IntraFunctionFlowTracer:
         source_location: SourceSpan,
         max_hops: int,
         timeout: float,
-    ) -> tuple[tuple[ValueFlowEdge, ...], list[AnalysisGap]]:
+    ) -> StitchedEdgeSet:
+        """The memoized multi-hop edge set from *source_fn_fqn* to *sink_fn_fqn*.
+
+        :meth:`_compute_multi_hop_edges` is a pure function of the two function
+        FQNs, *max_hops* and the tracer's immutable inputs -- not of the queried
+        expressions, and not of *source_location*, which only dates a timeout
+        gap.  The memo is keyed on exactly what it depends on (*timeout* too, so
+        a caller that asks for a different time budget never receives a result
+        computed under another one).
+
+        A traversal the wall clock cut short is *not* complete and not
+        deterministic: it is returned with its timeout gap, attributed to this
+        query's *source_location*, but never stored, so the next query
+        re-traverses rather than inheriting a truncated set.  A stored set is
+        therefore always the complete one an unbounded traversal would give.
+        """
+
+        def build() -> tuple[StitchedEdgeSet, bool]:
+            edges, gaps, other_dead, timed_out = self._compute_multi_hop_edges(
+                source_fn_fqn=source_fn_fqn,
+                sink_fn_fqn=sink_fn_fqn,
+                max_hops=max_hops,
+                timeout=timeout,
+            )
+            if timed_out:
+                # The timeout is always the last gap the traversal records.
+                gaps.append(
+                    _gap(
+                        "multi-hop traversal timed out",
+                        affected_location=source_location,
+                        fn_fqn=f"{source_fn_fqn}->{sink_fn_fqn}",
+                    ),
+                )
+            return (
+                StitchedEdgeSet(edges, dedupe_gaps(tuple(gaps)), other_dead=other_dead),
+                not timed_out,
+            )
+
+        return self._edge_sets.fetch(
+            ("multi", source_fn_fqn, sink_fn_fqn, max_hops, timeout), build
+        )
+
+    def _compute_multi_hop_edges(
+        self,
+        *,
+        source_fn_fqn: str,
+        sink_fn_fqn: str,
+        max_hops: int,
+        timeout: float,
+    ) -> tuple[tuple[ValueFlowEdge, ...], list[AnalysisGap], frozenset[int], bool]:
         """Collect VFG + bridge edges along all call-graph paths to the sink.
 
         BFS-expands the call graph from *source_fn_fqn*, collecting
         value-flow edges and arg→param / return→result bridge edges for
-        every function and call boundary encountered.  Stops when:
+        every function and call boundary encountered.  Callee edges on lines a
+        call provably skips under its literal flag arguments are left out
+        (FLAW-433); the third element is the set of *sink_fn_fqn* lines dead
+        under every call that reached it, and the fourth says whether the
+        wall-clock *timeout* cut the traversal short (its gap is left to the
+        caller).  Stops when:
 
         * *sink_fn_fqn* is included in the collected set, or
         * *max_hops* depth is exhausted, or
@@ -605,29 +894,29 @@ class IntraFunctionFlowTracer:
         """
         assert self._call_graph is not None
         deadline = time.monotonic() + timeout
+        timed_out = False
 
         all_edges: list[ValueFlowEdge] = []
         all_gaps: list[AnalysisGap] = []
         visited_fqns: set[str] = set()
+        # Callee lines still dead under every call context seen so far
+        # (FLAW-433): a callee entered from several calls keeps the union of
+        # what any of them can execute.
+        dead_by_fqn: dict[str, frozenset[int]] = {}
+        sink_dead: frozenset[int] | None = None
 
         # BFS frontier: (function_fqn, depth)
         frontier: deque[tuple[str, int]] = deque([(source_fn_fqn, 0)])
         visited_fqns.add(source_fn_fqn)
 
-        # Always include source and sink function edges.
-        all_edges.extend(self._edges_by_fn.get(source_fn_fqn, ()))
-        all_edges.extend(self._edges_by_fn.get(sink_fn_fqn, ()))
+        # Always include source and sink function edges (the sink's are
+        # placed second once its call contexts are known, see below).
+        all_edges.extend(self._scoped_fn_edges(source_fn_fqn))
         visited_fqns.add(sink_fn_fqn)
 
         while frontier:
             if time.monotonic() > deadline:
-                all_gaps.append(
-                    _gap(
-                        "multi-hop traversal timed out",
-                        affected_location=source_location,
-                        fn_fqn=f"{source_fn_fqn}->{sink_fn_fqn}",
-                    ),
-                )
+                timed_out = True
                 break
 
             current_fqn, depth = frontier.popleft()
@@ -654,8 +943,8 @@ class IntraFunctionFlowTracer:
                 all_gaps.extend(param_gaps)
 
                 # Stitch return→call-result bridge.
-                callee_edges = self._edges_by_fn.get(callee_fqn, ())
-                caller_edges = self._edges_by_fn.get(current_fqn, ())
+                callee_edges = self._callee_edges(call)
+                caller_edges = self._scoped_fn_edges(current_fqn)
                 return_edges, return_gaps = self._return_call_edges(
                     call,
                     callee_edges=callee_edges,
@@ -664,12 +953,66 @@ class IntraFunctionFlowTracer:
                 all_edges.extend(return_edges)
                 all_gaps.extend(return_gaps)
 
-                if callee_fqn not in visited_fqns:
+                dead = self._pruning.dead_lines(call)
+                if callee_fqn == sink_fn_fqn and callee_fqn != source_fn_fqn:
+                    sink_dead = dead if sink_dead is None else sink_dead & dead
+                elif callee_fqn not in visited_fqns:
                     visited_fqns.add(callee_fqn)
+                    dead_by_fqn[callee_fqn] = dead
                     all_edges.extend(callee_edges)
                     frontier.append((callee_fqn, depth + 1))
+                elif callee_fqn in dead_by_fqn and dead_by_fqn[callee_fqn] - dead:
+                    # Re-entered under a context that executes lines an earlier
+                    # context could not: add just those lines' edges.
+                    revived = dead_by_fqn[callee_fqn] - dead
+                    dead_by_fqn[callee_fqn] = dead_by_fqn[callee_fqn] & dead
+                    all_edges.extend(
+                        edge
+                        for edge in self._scoped_fn_edges(callee_fqn)
+                        if edge.source_location.line in revived
+                    )
 
-        return tuple(all_edges), all_gaps
+        sink_edges = _without_lines(self._scoped_fn_edges(sink_fn_fqn), sink_dead)
+        root_count = len(self._scoped_fn_edges(source_fn_fqn))
+        all_gaps.extend(self._scope_gaps(visited_fqns))
+        return (
+            (*all_edges[:root_count], *sink_edges, *all_edges[root_count:]),
+            all_gaps,
+            sink_dead or frozenset(),
+            timed_out,
+        )
+
+    def _callee_edges(self, call: CallEdge) -> tuple[ValueFlowEdge, ...]:
+        """The callee's edges *call* can execute (FLAW-433 constant-flag pruning)."""
+        return _without_lines(
+            self._scoped_fn_edges(call.callee_fqn or ""), self._pruning.dead_lines(call)
+        )
+
+    def _one_hop_edge_set(self, source_fn_fqn: str, sink_fn_fqn: str) -> StitchedEdgeSet:
+        """The memoized one-hop edge set for a distinct function pair.
+
+        :meth:`_one_hop_edges` reads only the pair, the call-pair index, the
+        pruning and the per-function edges, so it is a pure function of the pair
+        and the tracer's immutable inputs and is complete by construction (there
+        is no clock in it).  Its edges are only ever consulted when the pair has a
+        direct call, so a pair without one is stored with none.
+        """
+
+        def build() -> tuple[StitchedEdgeSet, bool]:
+            edges, bridge_gaps, has_direct_call = self._one_hop_edges(
+                source_fn_fqn=source_fn_fqn,
+                sink_fn_fqn=sink_fn_fqn,
+            )
+            return (
+                StitchedEdgeSet(
+                    edges if has_direct_call else (),
+                    dedupe_gaps(tuple(bridge_gaps)),
+                    has_direct_call=has_direct_call,
+                ),
+                True,
+            )
+
+        return self._edge_sets.fetch(("one", source_fn_fqn, sink_fn_fqn), build)
 
     def _one_hop_edges(
         self,
@@ -678,9 +1021,6 @@ class IntraFunctionFlowTracer:
         sink_fn_fqn: str,
     ) -> tuple[tuple[ValueFlowEdge, ...], list[AnalysisGap], bool]:
         """Return VFG plus direct-call bridge edges for the two functions."""
-        source_edges = self._edges_by_fn.get(source_fn_fqn, ())
-        sink_edges = self._edges_by_fn.get(sink_fn_fqn, ())
-        relevant_edges = (*source_edges, *sink_edges)
         bridge_edges: list[ValueFlowEdge] = []
         gaps: list[AnalysisGap] = []
         has_direct_call = False
@@ -697,6 +1037,16 @@ class IntraFunctionFlowTracer:
         pair_index = self._call_pair_index()
         forward = pair_index.get((source_fn_fqn, sink_fn_fqn), ())
         reverse = pair_index.get((sink_fn_fqn, source_fn_fqn), ())
+        # The callee side keeps only the lines its calls can execute (FLAW-433):
+        # the source function when the sink calls it, the sink when it is
+        # called by the source.  Mutual calls leave both untouched.
+        source_edges = self._scoped_fn_edges(source_fn_fqn)
+        sink_edges = self._scoped_fn_edges(sink_fn_fqn)
+        if reverse and not forward:
+            source_edges = _without_lines(source_edges, self._common_dead(reverse))
+        elif forward and not reverse:
+            sink_edges = _without_lines(sink_edges, self._common_dead(forward))
+        relevant_edges = (*source_edges, *sink_edges)
         if forward or reverse:
             has_direct_call = True
             for _seq, call in sorted((*forward, *reverse), key=lambda item: item[0]):
@@ -713,7 +1063,46 @@ class IntraFunctionFlowTracer:
                     bridge_edges.extend(return_edges)
                     gaps.extend(return_gaps)
 
+        gaps.extend(self._scope_gaps((source_fn_fqn, sink_fn_fqn)))
         return (*relevant_edges, *bridge_edges), gaps, has_direct_call
+
+    def _common_dead(self, calls: Sequence[tuple[int, CallEdge]]) -> frozenset[int]:
+        """Callee lines dead under *every* one of *calls* (FLAW-433)."""
+        dead: frozenset[int] | None = None
+        for _seq, call in calls:
+            lines = self._pruning.dead_lines(call)
+            dead = lines if dead is None else dead & lines
+            if not dead:
+                return frozenset()
+        return dead or frozenset()
+
+    def _calls_ruling_out(
+        self, source_fn_fqn: str, line: int, *, callers: frozenset[str] | None = None
+    ) -> tuple[Location, ...]:
+        """The resolved calls into *source_fn_fqn* (from *callers*, default any),
+        when every one of them skips *line*."""
+        self._call_pair_index()  # fills ``_calls_by_callee`` too
+        calls = [
+            call
+            for caller, pair in self._calls_by_callee.get(source_fn_fqn, ())
+            if callers is None or caller in callers
+            for _seq, call in pair
+        ]
+        if not calls or any(line not in self._pruning.dead_lines(call) for call in calls):
+            return ()
+        return tuple(location(call.location) for call in calls)
+
+    def calls_skipping_line(
+        self, *, source_fn_fqn: str, sink_fn_fqn: str, line: int
+    ) -> tuple[CallEdge, ...]:
+        """The calls from *sink_fn_fqn* into *source_fn_fqn*, when every one skips *line*.
+
+        Empty when there is no such call or some call may execute *line*.
+        """
+        reverse = self._call_pair_index().get((sink_fn_fqn, source_fn_fqn), ())
+        if reverse and line in self._common_dead(reverse):
+            return tuple(call for _seq, call in reverse)
+        return ()
 
     def _call_pair_index(self) -> dict[tuple[str, str], list[tuple[int, CallEdge]]]:
         """Index resolved call edges by ``(caller_fqn, callee_fqn)``, built once.
@@ -737,6 +1126,10 @@ class IntraFunctionFlowTracer:
                 if call.callee_fqn is None:
                     continue
                 index.setdefault((call.caller_fqn, call.callee_fqn), []).append((seq, call))
+            # Group the pairs by callee, keeping the pair order above, so
+            # ``_calls_ruling_out`` need not scan every pair to find one callee's.
+            for (caller, callee), pair in index.items():
+                self._calls_by_callee.setdefault(callee, []).append((caller, pair))
             self._calls_by_pair = index
         return index
 
@@ -786,11 +1179,12 @@ class IntraFunctionFlowTracer:
         fn_fqn: str,
     ) -> tuple[tuple[ValueFlowEdge, ...], tuple[AnalysisGap, ...], bool]:
         """Compute the same-function one-hop edge set (the memoized body)."""
-        caller_edges = self._edges_by_fn.get(fn_fqn, ())
+        caller_edges = self._scoped_fn_edges(fn_fqn)
         relevant_edges: list[ValueFlowEdge] = [*caller_edges]
         bridge_edges: list[ValueFlowEdge] = []
         gaps: list[AnalysisGap] = []
         has_direct_call = False
+        entered = {fn_fqn}
         assert self._call_graph is not None
 
         for call in self._call_graph.edges_from(fn_fqn):
@@ -810,7 +1204,8 @@ class IntraFunctionFlowTracer:
                 # resolved target, not an analysis gap — skip without a gap.
                 continue
             has_direct_call = True
-            callee_edges = self._edges_by_fn.get(call.callee_fqn, ())
+            entered.add(call.callee_fqn)
+            callee_edges = self._callee_edges(call)
             relevant_edges.extend(callee_edges)
             param_edges, param_gaps = self._argument_parameter_edges(call)
             return_edges, return_gaps = self._return_call_edges(
@@ -823,6 +1218,7 @@ class IntraFunctionFlowTracer:
             gaps.extend(param_gaps)
             gaps.extend(return_gaps)
 
+        gaps.extend(self._scope_gaps(entered))
         return (*relevant_edges, *bridge_edges), tuple(gaps), has_direct_call
 
     def _argument_parameter_edges(
@@ -855,9 +1251,9 @@ class IntraFunctionFlowTracer:
                 continue
             edges.append(
                 ValueFlowEdge(
-                    source_expr=argument.expression,
+                    source_expr=self._scoped(argument.expression, call.caller_fqn),
                     source_location=argument.location,
-                    target_expr=param.name,
+                    target_expr=self._scoped(param.name, call.callee_fqn),
                     target_location=param.location,
                     kind=FlowKind.ARGUMENT,
                     containing_function_fqn=None,
@@ -904,7 +1300,7 @@ class IntraFunctionFlowTracer:
                 ValueFlowEdge(
                     source_expr=return_edge.target_expr,
                     source_location=return_edge.target_location,
-                    target_expr=result_expr,
+                    target_expr=self._scoped(result_expr, call.caller_fqn),
                     target_location=call.location,
                     kind=FlowKind.RETURN,
                     containing_function_fqn=None,
@@ -918,6 +1314,15 @@ class IntraFunctionFlowTracer:
 
 
 # -- Internal helpers -------------------------------------------------
+
+
+def _without_lines(
+    edges: tuple[ValueFlowEdge, ...], dead: frozenset[int] | None
+) -> tuple[ValueFlowEdge, ...]:
+    """*edges* minus those whose source sits on a *dead* line (FLAW-433)."""
+    if not dead:
+        return edges
+    return tuple(edge for edge in edges if edge.source_location.line not in dead)
 
 
 def _matching_parameter(
@@ -987,16 +1392,21 @@ def _missing_node_gap(
     fn_fqn: str,
     exact_source: bool = False,
 ) -> AnalysisGap | None:
-    """Return a gap when either requested endpoint is absent from the graph."""
+    """Return a gap when either requested endpoint is absent from the graph.
+
+    The endpoints may be function-scoped node names (see
+    :meth:`IntraFunctionFlowTracer._scoped`); the message names them by their
+    source spelling, never by the internal scoped form.
+    """
     if not index.has_source_node(source_location, source_expr, exact=exact_source):
         return _gap(
-            f"source node {source_expr!r} is missing from value-flow graph",
+            f"source node {_unscoped(source_expr)!r} is missing from value-flow graph",
             affected_location=source_location,
             fn_fqn=fn_fqn,
         )
     if not index.has_sink_node(sink_location, sink_expr):
         return _gap(
-            f"sink node {sink_expr!r} is missing from value-flow graph",
+            f"sink node {_unscoped(sink_expr)!r} is missing from value-flow graph",
             affected_location=sink_location,
             fn_fqn=fn_fqn,
         )
@@ -1037,7 +1447,12 @@ def _flow_description(edge: ValueFlowEdge) -> str:
     """Human-readable description for a flow step."""
     kind_name = edge.kind.value
     verb = _FLOW_KIND_DESCRIPTIONS.get(kind_name, kind_name)
-    return f"{edge.source_expr} {verb} {edge.target_expr}"
+    return f"{_unscoped(edge.source_expr)} {verb} {_unscoped(edge.target_expr)}"
+
+
+def _unscoped(expression: str) -> str:
+    """The source spelling of a (possibly function-scoped) node name."""
+    return expression.split(_SCOPE_SEPARATOR, 1)[0]
 
 
 def _path_to_steps(
@@ -1054,7 +1469,7 @@ def _path_to_steps(
     steps.append(
         FlowStep(
             location=location(first_edge.source_location),
-            expression=first_edge.source_expr,
+            expression=_unscoped(first_edge.source_expr),
             description="source value",
             kind=None,
         )
@@ -1064,7 +1479,7 @@ def _path_to_steps(
     steps.extend(
         FlowStep(
             location=location(edge.target_location),
-            expression=edge.target_expr,
+            expression=_unscoped(edge.target_expr),
             description=_flow_description(edge),
             kind=edge.kind.value,
         )

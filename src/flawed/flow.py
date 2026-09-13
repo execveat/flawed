@@ -498,6 +498,16 @@ class FlowTrace:
     gaps: tuple[AnalysisGap, ...] = ()
     """Analysis gaps encountered while attempting to trace this flow."""
 
+    ruled_out_by: tuple[Location, ...] = ()
+    """Resolved call sites whose literal flag arguments keep the source line from running.
+
+    Non-empty only when every *resolved* call on the way into the source's
+    function passes a literal flag under which the source line cannot execute
+    (constant-flag pruning).  A call Layer 1 could not resolve, or a dynamic
+    dispatch, may still reach it: those surface in :attr:`gaps`, which a
+    caller should read alongside.  Tells "pruned" apart from "no path found".
+    """
+
     def __repr__(self) -> str:
         arrow = "→" if self.reachable else "↛"
         return (

@@ -28,6 +28,7 @@ from flawed._semantic._flow_tracer import (
     FlowQueryCounter,
     IntraFunctionFlowTracer,
     _unresolved_callee_gap,
+    _unscoped,
 )
 from flawed.core import AnalysisGap, GapKind
 
@@ -1215,8 +1216,9 @@ def _reference_one_hop_edges(
     the returned edges, their order, the gaps, or ``has_direct_call`` is a
     behavior change and therefore a bug in the optimization.
     """
-    source_edges = tracer._edges_by_fn.get(source_fn_fqn, ())
-    sink_edges = tracer._edges_by_fn.get(sink_fn_fqn, ())
+    # Stitched edge sets scope each function's locals (FLAW-437).
+    source_edges = tracer._scoped_fn_edges(source_fn_fqn)
+    sink_edges = tracer._scoped_fn_edges(sink_fn_fqn)
     relevant_edges = (*source_edges, *sink_edges)
     bridge_edges: list[ValueFlowEdge] = []
     gaps: list[AnalysisGap] = []
@@ -1288,7 +1290,9 @@ class TestOneHopEdgesIndexEquivalence:
         )
         assert direct is True
         # The arg→param bridge is present (ua reaches pb).
-        assert any(e.source_expr == "ua" and e.target_expr == "pb" for e in edges)
+        assert any(
+            _unscoped(e.source_expr) == "ua" and _unscoped(e.target_expr) == "pb" for e in edges
+        )
         assert gaps == []
 
     def test_reverse_call_matches_reference(self) -> None:
@@ -1353,7 +1357,9 @@ class TestOneHopEdgesIndexEquivalence:
         # Both bridges present; the reverse (return→result) bridge precedes the
         # forward (arg→param) bridge, matching the global call order.
         bridge_pairs = [
-            (e.source_expr, e.target_expr) for e in edges if e.containing_function_fqn is None
+            (_unscoped(e.source_expr), _unscoped(e.target_expr))
+            for e in edges
+            if e.containing_function_fqn is None
         ]
         assert bridge_pairs.index(("ret", "a()")) < bridge_pairs.index(("ua", "pb"))
 
@@ -1466,7 +1472,8 @@ def _reference_same_function_one_hop_edges(
     their order, the gaps, or ``has_direct_call`` is a behavior change and
     therefore a bug in the optimization.
     """
-    caller_edges = tracer._edges_by_fn.get(fn_fqn, ())
+    # Stitched edge sets scope each function's locals (FLAW-437).
+    caller_edges = tracer._scoped_fn_edges(fn_fqn)
     relevant_edges: list[ValueFlowEdge] = [*caller_edges]
     bridge_edges: list[ValueFlowEdge] = []
     gaps: list[AnalysisGap] = []
@@ -1479,7 +1486,7 @@ def _reference_same_function_one_hop_edges(
         if call.callee_fqn == fn_fqn:
             continue  # self-recursion: resolved target, no new frame to bridge
         has_direct_call = True
-        callee_edges = tracer._edges_by_fn.get(call.callee_fqn, ())
+        callee_edges = tracer._scoped_fn_edges(call.callee_fqn)
         relevant_edges.extend(callee_edges)
         param_edges, param_gaps = tracer._argument_parameter_edges(call)
         return_edges, return_gaps = tracer._return_call_edges(
@@ -1556,7 +1563,10 @@ class TestSameFunctionOneHopMemoization:
         # The unresolved dynamic call surfaces an explicit gap (FN-safety).
         assert any("unresolved call target" in g.message for g in gap_tuple)
         # The arg→param bridge (user_input → query) is present.
-        assert any(e.source_expr == "user_input" and e.target_expr == "query" for e in edges)
+        assert any(
+            _unscoped(e.source_expr) == "user_input" and _unscoped(e.target_expr) == "query"
+            for e in edges
+        )
         # Gaps are an immutable tuple, not a mutable list.
         assert isinstance(gap_tuple, tuple)
 

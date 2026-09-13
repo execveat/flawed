@@ -156,6 +156,25 @@ class ControlFlowView:
                 return False
         return True
 
+    def exits(self, block_ids: frozenset[int]) -> tuple[tuple[str, SourceSpan | None], ...]:
+        """``(edge label, source block's last statement)`` for each edge leaving *block_ids*.
+
+        Labels are the L1 CFG's (``"return"``, ``"raise"``, ``"implicit_return"``,
+        ``"fallthrough"``, ...).  Empty when no CFG backs the view.
+        """
+        if self._graph is None:
+            return ()
+        last = {
+            block.id: (block.statements[-1] if block.statements else None)
+            for block in self._graph.blocks
+            if block.id in block_ids
+        }
+        return tuple(
+            (edge.label, last.get(edge.source_id))
+            for edge in self._graph.edges
+            if edge.source_id in block_ids and edge.target_id not in block_ids
+        )
+
     def branch_arm_block_ids(self, location: Location, *, direction: bool) -> frozenset[int]:
         """Return CFG blocks that belong only to one arm of a branch.
 
