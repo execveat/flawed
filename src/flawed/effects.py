@@ -289,6 +289,16 @@ class Effect:
     Only populated for key-scoped effects like session access.
     """
 
+    exempts: str | None = None
+    """Security-check category this effect switches off, or ``None``.
+
+    Set when a provider declares the call as an *exemption* from a protection
+    (e.g. Flask-WTF ``csrf.exempt(view)`` exempts ``"CSRF"``).  It names the
+    same family as :attr:`~flawed.conditions.Check.category`, so a rule can
+    ask which decision relaxes which protection
+    (:meth:`~flawed.conditions.Condition.relaxes`).
+    """
+
     def __repr__(self) -> str:
         # StateScope is a Flag: a single member has a name, a combined value
         # (SESSION | SERVER) has name=None — render the latter via str().

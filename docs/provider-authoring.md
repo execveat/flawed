@@ -107,6 +107,106 @@ matching. Model a new provider on an existing one of the same framework shape
 (a routing framework, an auth library, a crypto library) rather than from
 scratch.
 
+## Fields that sharpen the model
+
+A few optional fields on existing patterns let a provider state facts the engine
+cannot infer from a call's name alone. Each defaults to "no claim", so a provider
+that omits them is unaffected.
+
+### `exempts` — a call that switches a check off
+
+On `EffectCallPattern` and `ControlPlaneExemptionPattern`. Names the check
+category the call exempts its target from. It is the same string a
+`SecurityCheckPattern` / `CheckRegistrationPattern` declares as `category`, so the
+two sides meet:
+
+```python
+EffectCallPattern(
+    fqn="flask_wtf.csrf.CSRFProtect.exempt",
+    category="CONFIG_WRITE",
+    scope="SERVER",
+    exempts="CSRF",             # pairs with category="CSRF" on the check side
+)
+```
+
+- `EffectCallPattern(exempts=...)` surfaces as `Effect.exempts` on every matching
+  call, and so feeds `Condition.relaxes` (an exemption a branch performs).
+- `ControlPlaneExemptionPattern(exempts=...)` covers an exemption that names its
+  target by argument at import time (`csrf.exempt(view)` / `csrf.exempt(blueprint)`
+  with no enclosing route). It attributes the exemption to the named view's route(s),
+  and feeds `Route.protected_by` (a registration-time exemption removes the route's
+  coverage).
+
+A provider that models an exemption should declare both. Only Flask-WTF declares
+`exempts` today.
+
+### `none_continues` — a hook whose `None` return lets the request go on
+
+On `LifecycleDecoratorPattern`. Set it when the framework treats a hook's `None`
+return as "carry on" and any other return value as the response (Flask
+`before_request`). The engine then knows a hook arm that returns `None` still runs
+the handler, and one that returns a value ends the request (`Condition.continues_after`):
+
+```python
+LifecycleDecoratorPattern(
+    fqn="flask.Flask.before_request",
+    hook_type=HookType.BEFORE_HANDLER,
+    scope="global",
+    none_continues=True,
+)
+```
+
+### `loads_entity` and `persists_entities` — ORM writes by attribute assignment
+
+On `EffectCallPattern`. An ORM unit of work tracks the objects it loads, and an
+attribute assignment on one becomes a database write at the next flush. Mark the
+calls that *return* a tracked object with `loads_entity=True` and the calls that
+*write the pending changes* with `persists_entities=True`; the engine then reports
+`user.bio = ...` followed by `session.commit()` as a `DB_WRITE` effect on
+`user.bio`. When it cannot show the object is tracked it records an analysis gap
+instead of guessing.
+
+```python
+EffectCallPattern(fqn="sqlalchemy.orm.session.Session.get", category="DB_READ", loads_entity=True)
+EffectCallPattern(fqn="sqlalchemy.orm.session.Session.commit", category="DB_WRITE", persists_entities=True)
+```
+
+### `loaded_by` — a state proxy backed by a registered callback
+
+On `StateProxyPattern`. Lists the registrations whose callback returns the proxied
+object, so a write through the proxy is recognised as a write to a tracked entity
+(Flask-Login's `current_user` is whatever the registered `user_loader` returns):
+
+```python
+StateProxyPattern(
+    fqn="flask_login.current_user",
+    resolves_to="flask.g._login_user",
+    scope="REQUEST",
+    loaded_by=("flask_login.LoginManager.user_loader",),
+)
+```
+
+With the user loader returning `db.session.get(User, user_id)`,
+`current_user.bio = request.form["bio"]` then `db.session.commit()` is reported as a
+`DB_WRITE` on `current_user.bio`.
+
+### `key` — an attribute that is one named input
+
+On `InputAttributePattern`. Most input attributes are containers read through a
+later subscript or `.get(...)` (`request.headers.get("X-Token")`). An attribute that
+stands for a single named input declares the name, so its reads carry a keyed source
+(`Header(name="Authorization")`) instead of an anonymous one and are never re-keyed
+by a following `.get(...)`:
+
+```python
+InputAttributePattern(
+    receiver_fqn="flask.globals.request",
+    attribute="authorization",
+    source_type="Header",
+    key="Authorization",
+)
+```
+
 ## Registering and verifying
 
 Built-in providers are discovered automatically: any `Provider` subclass in a

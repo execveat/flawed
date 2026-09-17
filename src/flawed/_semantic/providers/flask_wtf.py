@@ -115,12 +115,14 @@ class FlaskWtfProvider(Provider):
             category="CONFIG_WRITE",
             scope="SERVER",
             description="Marks view or blueprint as CSRF-exempt (public import path)",
+            exempts="CSRF",
         ),
         EffectCallPattern(
             fqn="flask_wtf.csrf.CSRFProtect.exempt",
             category="CONFIG_WRITE",
             scope="SERVER",
             description="Marks view or blueprint as CSRF-exempt",
+            exempts="CSRF",
         ),
         # CSRF token generation writes to session
         EffectCallPattern(
@@ -248,5 +250,6 @@ class FlaskWtfProvider(Provider):
             scope="SERVER",
             target_arg=0,
             description="csrf.exempt(view|blueprint) call-form CSRF exemption",
+            exempts="CSRF",
         ),
     )

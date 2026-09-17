@@ -1,0 +1,17 @@
+{
+  "attributes": 18,
+  "call_edges": 14,
+  "cfgs": 5,
+  "classes": 0,
+  "decorators": 3,
+  "errors": 7,
+  "fatal_errors": 0,
+  "functions": 5,
+  "imports": 2,
+  "l1_schema_version": "5",
+  "pipeline_version": "0.6.2",
+  "record_schema_fingerprint": "913f0190fc3be738",
+  "symbol_refs": 17,
+  "type_enrichment_facts": 7,
+  "value_flow_edges": 48
+}

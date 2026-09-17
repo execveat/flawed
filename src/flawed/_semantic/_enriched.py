@@ -17,7 +17,7 @@ non-field state to frozen dataclasses.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 from flawed.blueprint import Blueprint
 from flawed.calls import CallSite
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     )
     from flawed._semantic._scope import ConcreteCodeScope
     from flawed.calls import Argument
+    from flawed.conditions import Check
     from flawed.core import AnalysisGap
     from flawed.inputs import InputSource
 
@@ -120,6 +121,12 @@ class EnrichedRoute(Route):
     lifecycle observations.
     """
 
+    # Declared defaults for the registration state ``_attach_registration_state``
+    # sets per route: a route built without it (a test double, a future builder
+    # path) has no registered checks instead of raising ``AttributeError``.
+    _registered_checks: ClassVar[tuple[Check, ...]] = ()
+    _registration_exempts: ClassVar[frozenset[str]] = frozenset()
+
     @property
     def body(self) -> ConcreteCodeScope:  # type: ignore[override]
         """Direct handler body as a queryable scope."""
@@ -157,6 +164,14 @@ class EnrichedRoute(Route):
     def blueprint(self) -> Blueprint | None:
         """The route group owning this route, or ``None`` if top-level."""
         return cast("Blueprint | None", object.__getattribute__(self, "_blueprint"))
+
+    def protected_by(self, category: str) -> Check | None:
+        """The registered check of *category* covering this route, unless exempted."""
+        exempted = cast("frozenset[str]", object.__getattribute__(self, "_registration_exempts"))
+        if category in exempted:
+            return None
+        registered = cast("tuple[Check, ...]", object.__getattribute__(self, "_registered_checks"))
+        return next((check for check in registered if category in check.category.split("|")), None)
 
     def branch(self, method: HttpMethod | str) -> ConcreteCodeScope | None:  # type: ignore[override]
         """Code scope for a single HTTP method branch when one is modeled."""

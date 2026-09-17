@@ -348,6 +348,14 @@ class InputAttributePattern:
     """Declares that accessing an attribute on a type yields user input.
 
     Matches ``request.args``, ``request.form``, etc.
+
+    Most attributes are *containers* whose reads are keyed by a later subscript
+    or ``.get(...)`` (``request.headers.get("X-Token")``).  An attribute that
+    stands for **one named input** declares that name as ``key``:
+    ``request.authorization`` is the ``Authorization`` header and
+    ``request.content_type`` the ``Content-Type`` header, so its reads carry
+    ``Header(name="Authorization")`` instead of an anonymous ``Header()`` and
+    are never re-keyed from a following ``.get(...)`` / subscript (FLAW-435).
     """
 
     receiver_fqn: str | tuple[str, ...]
@@ -355,6 +363,7 @@ class InputAttributePattern:
     source_type: str  # InputSource subclass name: "Query", "Form", etc.
     cardinality: str = "SINGLE"  # "SINGLE" | "MULTI"
     description: str = ""
+    key: str | None = None  # fixed input name for a single-input attribute
 
 
 @dataclass(frozen=True)
@@ -527,6 +536,8 @@ class EffectCallPattern:
         when: Optional predicate for conditional matching.
         names: Bare method names to match receiver-type-independently.
         description: Human-readable description.
+        exempts: Security-check category the call switches off (e.g.
+            ``"CSRF"`` for ``csrf.exempt``); surfaces as ``Effect.exempts``.
     """
 
     fqn: str | tuple[str, ...]
@@ -536,6 +547,14 @@ class EffectCallPattern:
     when: WhenPredicate | None = None
     names: tuple[str, ...] = ()
     description: str = ""
+    exempts: str | None = None
+    loads_entity: bool = False
+    """The call returns a session-tracked persistent object (an ORM unit of work's
+    entity, e.g. SQLAlchemy ``Session.get``): attribute writes on it are pending
+    database writes."""
+    persists_entities: bool = False
+    """The call writes the pending attribute changes of every tracked entity to the
+    database (SQLAlchemy ``Session.commit`` / ``flush``)."""
 
 
 @dataclass(frozen=True)
@@ -685,6 +704,15 @@ class LifecycleDecoratorPattern:
     hook_type: HookType
     scope: str = "global"  # "global" | "group"
     description: str = ""
+    none_continues: bool = False
+    """The framework continues the request when the hook returns ``None``.
+
+    Any other return value ends the request as its response (Flask
+    ``before_request``: "If any of these functions returns a value other than
+    None, the value is handled as if it was the return value from the view, and
+    further request handling is stopped").  So a hook arm that returns ``None``
+    -- or falls off the end -- lets the handler run.
+    """
 
 
 @dataclass(frozen=True)
@@ -772,6 +800,8 @@ class ControlPlaneExemptionPattern:
         target_arg: Positional argument that names the exempted target.
         target_kwarg: Keyword argument that names the exempted target.
         description: Human-readable description.
+        exempts: Security-check category the exemption switches off (e.g.
+            ``"CSRF"``); surfaces as ``Effect.exempts``.
     """
 
     registration_fqn: str | tuple[str, ...]
@@ -780,6 +810,7 @@ class ControlPlaneExemptionPattern:
     target_arg: int | None = 0
     target_kwarg: str | None = None
     description: str = ""
+    exempts: str | None = None
 
 
 @dataclass(frozen=True)
@@ -990,6 +1021,10 @@ class StateProxyPattern:
     resolves_to: str | tuple[str, ...]  # e.g. "flask.g._login_user"
     scope: str  # "REQUEST" | "SESSION" | "SERVER"
     description: str = ""
+    loaded_by: tuple[str, ...] = ()
+    """Registrations whose callback returns the proxied object (Flask-Login
+    ``LoginManager.user_loader``: ``current_user`` is what the user loader returns
+    for the session's user id)."""
 
 
 # =====================================================================

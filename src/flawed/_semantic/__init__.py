@@ -31,9 +31,14 @@ from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from flawed._index._bindings import NameScopes
 from flawed._index._pipeline import _PIPELINE_VERSION, build_index, load_index_from_artifacts
 from flawed._index._structural import discover_python_files
-from flawed._semantic._branch import attach_condition_branch_scopes, build_method_branch_scopes
+from flawed._semantic._branch import (
+    RequestExit,
+    attach_condition_branch_scopes,
+    build_method_branch_scopes,
+)
 from flawed._semantic._callee_graph import build_callee_graph, reachable_callees
 from flawed._semantic._cfgview import ControlFlowView, InterproceduralControlFlowView
 from flawed._semantic._check_conversion import ConcreteCondition, convert_check_matches
@@ -67,6 +72,8 @@ from flawed._semantic._effect_conversion import (
     convert_server_state_writes,
 )
 from flawed._semantic._enriched import EnrichedBlueprint, EnrichedInputRead
+from flawed._semantic._entity_writes import convert_entity_attribute_writes
+from flawed._semantic._flag_branches import ConstantArgumentPruning
 from flawed._semantic._flow_engine import (
     _WHOLE_VALUE_PRESERVING_STEP_KINDS as _WHOLE_VALUE_PRESERVING_STEP_KINDS,
 )
@@ -129,7 +136,7 @@ from flawed.conditions import Condition, ConditionKind, DenialKind, GuardClassif
 from flawed.core import AnalysisGap, GapKind
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
 
     from flawed._index import CodeIndex
     from flawed._index._graphs import CallGraph, ValueFlowGraph
@@ -282,8 +289,10 @@ class WebApp:
         "_function_records",
         "_functions",
         "_gaps",
+        "_pruning",
         "_repo_path",
         "_routes",
+        "_scopes",
         "_type_disagreements",
         "_value_flow",
     )
@@ -302,6 +311,8 @@ class WebApp:
         blueprints: ConcreteBlueprintCollection | None = None,
         flow_propagators: tuple[FlowPropagationEdge, ...] = (),
         gaps: tuple[AnalysisGap, ...] = (),
+        pruning: ConstantArgumentPruning | None = None,
+        scopes: NameScopes | None = None,
     ) -> None:
         self._repo_path = repo_path
         self._functions = functions
@@ -314,6 +325,8 @@ class WebApp:
         self._call_graph = call_graph
         self._flow_propagators = flow_propagators
         self._gaps = gaps
+        self._pruning = pruning
+        self._scopes = scopes
 
     @classmethod
     def from_index(
@@ -449,6 +462,7 @@ class WebApp:
             conditions_by_function=conditions_by_function,
             call_sites_by_caller=call_sites_by_caller,
             callee_graph=callee_graph,
+            request_exits=_request_exits(idx, converted.routes, converted.lifecycle_hooks),
         )
         semantic_gaps.extend(branch_gaps)
 
@@ -514,6 +528,8 @@ class WebApp:
             call_graph=idx.call_graph,
             flow_propagators=tuple(converted.flow_propagators),
             gaps=tuple(semantic_gaps),
+            pruning=ConstantArgumentPruning.from_index(idx),
+            scopes=NameScopes(idx.functions, idx.repo_root),
         )
 
     def repo_view(self) -> ConcreteRepoView:
@@ -530,7 +546,31 @@ class WebApp:
             call_graph=self._call_graph,
             flow_propagators=self._flow_propagators,
             gaps=self._gaps,
+            pruning=self._pruning,
+            scopes=self._scopes,
         )
+
+
+def _request_exits(
+    idx: CodeIndex,
+    routes: Sequence[Route],
+    hooks: Sequence[LifecycleHook],
+) -> dict[str, RequestExit]:
+    """What a return from each route handler / ``None``-continuing hook does.
+
+    A function project code also calls directly is a helper there too (its
+    return continues in the caller), so it gets no entry.
+    """
+    called = {edge.callee_fqn for edge in idx.call_graph.edges if edge.callee_fqn is not None}
+    exits = {
+        route.handler.fqn: RequestExit.HANDLER
+        for route in routes
+        if route.handler.fqn not in called
+    }
+    for hook in hooks:
+        if hook.none_continues and hook.handler.fqn not in called:
+            exits[hook.handler.fqn] = RequestExit.NONE_CONTINUES
+    return exits
 
 
 def _build_blueprints(
@@ -1078,6 +1118,10 @@ def _convert_provider_observations(
     _collect_server_state_effects(idx, functions_by_fqn, result.gaps, result.effects_by_function)
     _collect_inferred_state_effects(idx, functions_by_fqn, result.effects_by_function)
     _collect_principal_attr_write_effects(idx, functions_by_fqn, result.effects_by_function)
+    entity_effects, entity_gaps = convert_entity_attribute_writes(idx, functions_by_fqn, matches)
+    for effect in entity_effects:
+        result.effects_by_function[effect.function.fqn].append(effect)
+    result.gaps.extend(entity_gaps)
 
     dependency_result = convert_dependency_matches(
         dependency_matches,
@@ -1205,6 +1249,7 @@ def _attach_route_body_scopes(
     cross-file input reads on the route's body scope without requiring
     framework-specific knowledge.
     """
+    request_time = _request_time_functions(routes, lifecycle_hooks, callee_graph)
     for route in routes:
         handler = functions_by_fqn.get(route.handler.fqn)
         if handler is not None:
@@ -1384,33 +1429,10 @@ def _attach_route_body_scopes(
             functions_by_fqn=functions_by_fqn,
         )
         # Inject implicit checks from lifecycle registrations (e.g. CSRFProtect.init_app).
-        _empty = ConcreteCodeScope()
-        implicit_check_gaps: list[AnalysisGap] = []
-        for ic in implicit_checks:
-            if ic.hook_type not in {HookType.BEFORE_HANDLER, HookType.AFTER_HANDLER}:
-                continue
-            if not implicit_check_applies_to_route(ic, route):
-                continue
-            implicit_check_gaps.extend(ic.gaps)
-            full_stack_conditions.append(
-                ConcreteCondition(
-                    expression=ic.expression,
-                    location=ic.location,
-                    function=route.handler,
-                    kind=ConditionKind.CALL_RESULT,
-                    provenance=ic.provenance,
-                    category=ic.category,
-                    provider_id=ic.provider_id,
-                    _true_branch=_empty,
-                    _false_branch=_empty,
-                    _guard=GuardClassification(
-                        guarded_branch=_empty,
-                        denied_branch=_empty,
-                        denial_kind=DenialKind.UNKNOWN,
-                        confidence=0.8,
-                    ),
-                )
-            )
+        registered_checks, implicit_check_gaps = _registered_implicit_checks(
+            route, implicit_checks
+        )
+        full_stack_conditions.extend(registered_checks)
         # Attribute call-form control-plane exemptions (e.g. module-level
         # ``csrf.exempt(view)`` / ``csrf.exempt(blueprint)``) onto the targeted
         # route(s).  The call form has no enclosing function, so the ordinary
@@ -1418,10 +1440,10 @@ def _attach_route_body_scopes(
         # full_stack effect that effect-based consumers (``is_csrf_exemption``
         # over ``Config.write()`` effects) recognise -- symmetric with how a
         # programmatic lifecycle-hook exemption already appears in full_stack.
+        exemptions = _registration_exemptions(route, control_plane_exemptions, request_time)
         if handler is not None:
-            for exemption in control_plane_exemptions:
-                if control_plane_exemption_applies_to_route(exemption, route):
-                    full_stack_effects.append(build_exemption_effect(exemption, handler))
+            full_stack_effects.extend(build_exemption_effect(e, handler) for e in exemptions)
+        _attach_registration_state(route, registered_checks, exemptions)
         # FLAW-231: same closure-truncation gap over the full lifecycle stack
         # (handler + before/after-request hooks and their callees).
         full_stack_gaps.extend(
@@ -1462,6 +1484,87 @@ def _attach_route_body_scopes(
         )
         object.__setattr__(route, "_repo_path", str(idx.repo_root))
     return routes
+
+
+def _registered_implicit_checks(
+    route: Route, implicit_checks: tuple[ImplicitCheck, ...]
+) -> tuple[list[ConcreteCondition], list[AnalysisGap]]:
+    """Provider-installed lifecycle checks (e.g. ``CSRFProtect(app)``) covering *route*."""
+    _empty = ConcreteCodeScope()
+    implicit_check_gaps: list[AnalysisGap] = []
+    registered_checks: list[ConcreteCondition] = []
+    for ic in implicit_checks:
+        if ic.hook_type not in {HookType.BEFORE_HANDLER, HookType.AFTER_HANDLER}:
+            continue
+        if not implicit_check_applies_to_route(ic, route):
+            continue
+        implicit_check_gaps.extend(ic.gaps)
+        registered_checks.append(
+            ConcreteCondition(
+                expression=ic.expression,
+                location=ic.location,
+                function=route.handler,
+                kind=ConditionKind.CALL_RESULT,
+                provenance=ic.provenance,
+                category=ic.category,
+                provider_id=ic.provider_id,
+                _true_branch=_empty,
+                _false_branch=_empty,
+                _guard=GuardClassification(
+                    guarded_branch=_empty,
+                    denied_branch=_empty,
+                    denial_kind=DenialKind.UNKNOWN,
+                    confidence=0.8,
+                ),
+            )
+        )
+    return registered_checks, implicit_check_gaps
+
+
+def _registration_exemptions(
+    route: Route,
+    exemptions: tuple[ControlPlaneExemption, ...],
+    request_time: frozenset[str],
+) -> tuple[ControlPlaneExemption, ...]:
+    """Registration-time exemptions naming *route*.
+
+    ``csrf.exempt(view|bp)`` at module scope or in an app factory, and
+    ``@csrf.exempt``.  A call made by a route handler, a lifecycle hook or one
+    of their callees runs per request: a decision, not registration.
+    """
+    return tuple(
+        e
+        for e in exemptions
+        if (e.caller_fqn is None or e.caller_fqn not in request_time)
+        and control_plane_exemption_applies_to_route(e, route)
+    )
+
+
+def _request_time_functions(
+    routes: tuple[Route, ...],
+    hooks: tuple[LifecycleHook, ...],
+    callee_graph: Mapping[str, set[str]],
+) -> frozenset[str]:
+    """Route handlers, lifecycle hooks, and everything they (transitively) call."""
+    pending = [route.handler.fqn for route in routes] + [hook.handler.fqn for hook in hooks]
+    seen: set[str] = set()
+    while pending:
+        fqn = pending.pop()
+        if fqn not in seen:
+            seen.add(fqn)
+            pending.extend(callee_graph.get(fqn, ()))
+    return frozenset(seen)
+
+
+def _attach_registration_state(
+    route: Route,
+    registered_checks: list[ConcreteCondition],
+    exemptions: tuple[ControlPlaneExemption, ...],
+) -> None:
+    """Back ``Route.protected_by``: registered checks, minus what registration exempts."""
+    exempted = frozenset(e.exempts for e in exemptions if e.exempts is not None)
+    object.__setattr__(route, "_registered_checks", tuple(registered_checks))
+    object.__setattr__(route, "_registration_exempts", exempted)
 
 
 def _scope_parts_for_functions(
@@ -1817,6 +1920,8 @@ class ConcreteRepoView:
         blueprints: ConcreteBlueprintCollection | None = None,
         flow_propagators: tuple[FlowPropagationEdge, ...] = (),
         gaps: tuple[AnalysisGap, ...] = (),
+        pruning: ConstantArgumentPruning | None = None,
+        scopes: NameScopes | None = None,
     ) -> None:
         self.path = path
         self.snapshot = None
@@ -1836,6 +1941,8 @@ class ConcreteRepoView:
             functions=functions,
             routes=routes,
             flow_propagators=flow_propagators,
+            pruning=pruning,
+            scopes=scopes,
         )
 
     @property

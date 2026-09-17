@@ -108,6 +108,9 @@ class FlaskLoginProvider(Provider):
             resolves_to="flask.g._login_user",
             scope="REQUEST",
             description="LocalProxy to g._login_user, loaded from session/cookie",
+            # LoginManager._load_user calls the user_loader with session["_user_id"]
+            # first; the request_loader runs only when the session holds no user.
+            loaded_by=("flask_login.LoginManager.user_loader",),
         ),
     )
 

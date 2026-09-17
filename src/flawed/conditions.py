@@ -50,8 +50,8 @@ class CodeScope(Protocol):
 
     Kept local to avoid a domain-model import cycle through ``flawed.scopes``
     (``scopes`` -> ``collections`` -> ``conditions``).  Declares the query
-    surface branch scopes expose to rules: ``calls``, ``effects``, and
-    ``gaps``, with the same signatures as the concrete Rule API
+    surface branch scopes expose to rules: ``calls``, ``effects``,
+    ``checks``, and ``gaps``, with the same signatures as the concrete Rule API
     :class:`flawed.scopes.CodeScope` (which documents the full semantics).
 
     Returns are typed as plain iterables, not the rich L3 ``*Collection``
@@ -69,6 +69,10 @@ class CodeScope(Protocol):
 
     def calls(self, selector: FnSelector | None = None) -> Iterable[CallSite]:
         """Call sites in this branch, optionally filtered by function selector."""
+        ...
+
+    def checks(self, category: str | None = None) -> Iterable[object]:
+        """Recognised security checks in this branch, optionally of one category."""
         ...
 
     @property
@@ -285,7 +289,7 @@ class Condition:
 
     Set only when Layer 2 recognizes this condition as a provider-declared
     security check (see :meth:`~flawed.scopes.CodeScope.checks`), naming the
-    check family (e.g. ``"csrf"``, ``"auth"``).  ``None`` for ordinary
+    check family (e.g. ``"CSRF"``, ``"AUTHENTICATION"``).  ``None`` for ordinary
     structural conditions.  Concrete check conditions narrow this to ``str``.
     """
 
@@ -344,6 +348,85 @@ class Condition:
         if L2 cannot classify it as a guard or it is not a guard pattern.
         """
         raise RuntimeError("Rule API surface requires Semantic Layer context")
+
+    def continues_after(self, branch: bool) -> bool:  # noqa: ARG002 -- base: cannot tell
+        """Whether the request goes on to run more code after the *branch* arm.
+
+        ``False`` only when Layer 2 proves the arm ends the request: every exit
+        returns from the route handler (its response), or returns a non-``None``
+        value from a lifecycle hook whose framework treats that as the response
+        (Flask ``before_request``), or raises -- and the arm itself performs no
+        persistent state change.  An arm that falls through to later code, a
+        hook arm returning ``None``, or a return from a helper (whose caller
+        continues) all continue.  ``True`` when Layer 2 cannot tell.
+        """
+        return True
+
+    def relaxes(self, category: str) -> Effect | Check | None:
+        """The protection of *category* this decision switches off, or ``None``.
+
+        A decision relaxes a protection when one of its outcomes runs without
+        it.  Two witnesses, both from the branch arms (code only one outcome
+        runs):
+
+        - an arm performs an **exemption** of *category* -- an effect whose
+          :attr:`~flawed.effects.Effect.exempts` is *category*, e.g. Flask-WTF
+          ``csrf.exempt(view)`` called under ``if is_api_client():``;
+        - the other arm runs a :meth:`~flawed.scopes.CodeScope.checks` of
+          *category* that this arm does not, and the request goes on past this
+          arm (:meth:`continues_after`), e.g. a ``before_request`` hook's
+          ``if api_client(): return`` followed by ``csrf.protect()``.  A view arm
+          that returns its response (``if logged_in: return redirect("/")``
+          before ``form.validate_on_submit()``) ends the request: it skips the
+          check but relaxes nothing.
+
+        Exemptions that run before the branch appear in both arms; they are not
+        this decision's.  Only an exemption one arm performs and the other does
+        not (the same statement in both arms is excluded, different exemptions
+        in each arm both count).
+
+        Returns the witness (the exemption effect or the skipped check), so a
+        rule can cite it as evidence; ``None`` when neither arm relaxes it.
+
+        Example::
+
+            for decision in route.full_stack.conditions():
+                if decision.relaxes("CSRF"):
+                    ...  # a request-time decision about who may skip CSRF
+        """
+        exemptions = (
+            _exemptions(self.true_branch, category),
+            _exemptions(self.false_branch, category),
+        )
+        shared = {_site(e) for e in exemptions[0]} & {_site(e) for e in exemptions[1]}
+        for arm_exemptions in exemptions:
+            exemption = next((e for e in arm_exemptions if _site(e) not in shared), None)
+            if exemption is not None:
+                return exemption
+        arms = (
+            (True, self.true_branch, self.false_branch),
+            (False, self.false_branch, self.true_branch),
+        )
+        for branch, arm, other in arms:
+            skipped = next(iter(_checks(other, category)), None)
+            if skipped is not None and not _checks(arm, category) and self.continues_after(branch):
+                return skipped
+        return None
+
+
+def _exemptions(scope: CodeScope, category: str) -> tuple[Effect, ...]:
+    """Exemptions of *category* in a branch arm (including effects before the branch)."""
+    return tuple(effect for effect in scope.effects() if effect.exempts == category)
+
+
+def _site(effect: Effect) -> tuple[Location, str]:
+    """One exemption statement, whichever arm scope reports it."""
+    return (effect.location, effect.expression)
+
+
+def _checks(scope: CodeScope, category: str) -> tuple[Check, ...]:
+    """Checks of *category* in a branch arm."""
+    return tuple(check for check in scope.checks(category) if isinstance(check, Check))
 
 
 @dataclass(frozen=True)

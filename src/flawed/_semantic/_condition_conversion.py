@@ -79,10 +79,15 @@ class ConcreteStructuralCondition(Condition):
     _right_location: Location | None = None
     _true_branch: CodeScope | None = None
     _false_branch: CodeScope | None = None
+    _continues: tuple[bool, bool] = (True, True)
+    """Whether the request runs on past the (true, false) arm (set with the arms)."""
 
     @property
     def operator(self) -> str | None:
         return self._operator
+
+    def continues_after(self, branch: bool) -> bool:
+        return self._continues[0] if branch else self._continues[1]
 
     @property
     def true_branch(self) -> CodeScope:

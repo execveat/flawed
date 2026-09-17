@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from flawed.blueprint import Blueprint
+    from flawed.conditions import Check
     from flawed.core import AnalysisGap, Location, Provenance
     from flawed.function import Function
     from flawed.scopes import CodeScope
@@ -173,6 +174,30 @@ class Route:
         """
         locals()
         raise RuntimeError("Route.full_stack requires Semantic Layer context")
+
+    def protected_by(self, category: str) -> Check | None:
+        """The framework-registered check of *category* that covers this route, or ``None``.
+
+        A provider-installed request check -- e.g. Flask-WTF's ``CSRFProtect(app)``,
+        which validates every state-changing request -- covers every route it
+        applies to, unless the route is exempted from it **at registration**:
+        ``csrf.exempt(view)`` / ``csrf.exempt(blueprint)`` at import time, or
+        ``@csrf.exempt`` on the view.  ``None`` when no such check is registered
+        for the route or a registration-time exemption removes it.
+
+        An exemption made *during a request* (``csrf.exempt(view)`` inside a
+        ``before_request`` hook) does not count here: that is a decision's
+        relaxation (:meth:`~flawed.conditions.Condition.relaxes`), and it only
+        removes something from a route this method reports as protected.
+
+        Example::
+
+            for route in kb.routes:
+                if route.protected_by("CSRF") is None:
+                    continue  # never CSRF-protected: nothing to relax
+        """
+        locals()
+        raise RuntimeError("Route.protected_by requires Semantic Layer context")
 
     def branch(self, method: HttpMethod | str) -> CodeScope | None:
         """Code scope for a single HTTP method branch, if present.

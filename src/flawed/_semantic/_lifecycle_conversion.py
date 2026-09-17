@@ -53,6 +53,9 @@ class LifecycleHook:
     location: Location
     provenance: Provenance
     router_group_variable_fqn: str | None = None
+    none_continues: bool = False
+    """Returning ``None`` from the hook continues the request (see
+    :attr:`~flawed._semantic.providers._base.LifecycleDecoratorPattern.none_continues`)."""
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,13 @@ class ControlPlaneExemption:
     target_module: str | None = None
     provider_id: str | None = None
     gaps: tuple[AnalysisGap, ...] = ()
+    exempts: str | None = None
+    target_fqn: str | None = None
+    """The exempted function's exact FQN when known (the decorator form)."""
+    caller_fqn: str | None = None
+    """The function making the call, or ``None`` at module scope.  An app
+    factory's ``csrf.exempt(bp)`` is registration-time; one inside a route
+    handler or lifecycle hook (or their callees) is a request-time decision."""
 
 
 @dataclass(frozen=True)
@@ -152,7 +162,7 @@ def convert_lifecycle_match(
     if isinstance(descriptor, CheckRegistrationPattern):
         return _convert_check_registration_match(match, descriptor, router_group_info_by_var)
     if isinstance(descriptor, ControlPlaneExemptionPattern):
-        return _convert_control_plane_exemption_match(match, descriptor, functions_by_fqn)
+        return _convert_exemption_match(match, descriptor, functions_by_fqn)
     return LifecycleConversionResult(
         hooks=(),
         gaps=(
@@ -327,6 +337,7 @@ def _convert_decorator_match(
         location=location(match.location),
         provenance=_L2_LIFECYCLE_PROVENANCE,
         router_group_variable_fqn=group_info.variable_fqn if group_info is not None else None,
+        none_continues=descriptor.none_continues,
     )
     return LifecycleConversionResult(hooks=(hook,), gaps=match.predicate_gaps)
 
@@ -466,17 +477,20 @@ def _convert_control_plane_exemption_match(
     if not isinstance(fact, CallEdge):
         return LifecycleConversionResult(hooks=(), gaps=(_source_fact_gap(match),))
 
-    # In-handler calls are owned by the effect-conversion body path; only the
-    # orphaned module-scope form (caller not a function) needs re-attribution.
-    if fact.caller_fqn in functions_by_fqn:
-        return LifecycleConversionResult(hooks=(), gaps=match.predicate_gaps)
+    # A call inside a function keeps its caller: route assembly decides whether
+    # that function runs at registration (an app factory) or per request.
+    caller_fqn = fact.caller_fqn if fact.caller_fqn in functions_by_fqn else None
 
     target_expr = _target_expression(fact, descriptor)
+    target_name = simple_name(target_expr) if target_expr is not None else None
+    if caller_fqn is not None and target_name is None:
+        # In a function, a dynamic target (``csrf.exempt(view_func_lookup())``)
+        # is the request-time form; the body effect path owns it.
+        return LifecycleConversionResult(hooks=(), gaps=match.predicate_gaps)
     if target_expr is None:
         return LifecycleConversionResult(
             hooks=(), gaps=(*match.predicate_gaps, _missing_target_gap(match))
         )
-    target_name = simple_name(target_expr)
     if target_name is None:
         # A dynamic / non-name target (subscript, call result) cannot be
         # statically attributed to a route -- surface a gap, attribute nothing.
@@ -500,6 +514,46 @@ def _convert_control_plane_exemption_match(
         target_module=_module_fqn_from_instance_method(match.observed_fqn),
         provider_id=match.provider_id,
         gaps=match.predicate_gaps,
+        exempts=descriptor.exempts,
+        caller_fqn=caller_fqn,
+    )
+    return LifecycleConversionResult(hooks=(), exemptions=(exemption,), gaps=match.predicate_gaps)
+
+
+def _convert_exemption_match(
+    match: ProviderMatch,
+    descriptor: ControlPlaneExemptionPattern,
+    functions_by_fqn: Mapping[str, Function],
+) -> LifecycleConversionResult:
+    """An import-time exemption: the decorator form or the module-scope call form."""
+    if isinstance(match.source_fact, DecoratorFact):
+        return _decorator_exemption(match, descriptor, match.source_fact)
+    return _convert_control_plane_exemption_match(match, descriptor, functions_by_fqn)
+
+
+def _decorator_exemption(
+    match: ProviderMatch,
+    descriptor: ControlPlaneExemptionPattern,
+    fact: DecoratorFact,
+) -> LifecycleConversionResult:
+    """``@csrf.exempt`` on a function: an import-time exemption of exactly that function."""
+    kind = _exemption_effect_kind(match, descriptor)
+    if isinstance(kind, AnalysisGap):
+        return LifecycleConversionResult(hooks=(), gaps=(*match.predicate_gaps, kind))
+    category, scope = kind
+    module, _, name = fact.target_fqn.rpartition(".")
+    exemption = ControlPlaneExemption(
+        category=category,
+        scope=scope,
+        expression=f"@{fact.name}",
+        location=location(match.location),
+        provenance=_L2_LIFECYCLE_PROVENANCE,
+        target_name=name,
+        target_module=module or None,
+        provider_id=match.provider_id,
+        gaps=match.predicate_gaps,
+        exempts=descriptor.exempts,
+        target_fqn=fact.target_fqn,
     )
     return LifecycleConversionResult(hooks=(), exemptions=(exemption,), gaps=match.predicate_gaps)
 
@@ -520,6 +574,8 @@ def control_plane_exemption_applies_to_route(
     """
     suffix = f".{exemption.target_name}"
     handler_fqn = route.handler.fqn
+    if exemption.target_fqn is not None:
+        return handler_fqn == exemption.target_fqn
     if exemption.target_module is not None and handler_fqn == (
         f"{exemption.target_module}.{exemption.target_name}"
     ):
@@ -539,6 +595,7 @@ def build_exemption_effect(exemption: ControlPlaneExemption, handler: Function) 
         expression=exemption.expression,
         provenance=exemption.provenance,
         scope=exemption.scope,
+        exempts=exemption.exempts,
     )
 
 

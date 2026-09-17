@@ -528,6 +528,7 @@ def _convert_call_match(
                 provenance=_L2_EFFECT_PROVENANCE,
                 scope=scope_result.scope,
                 key=key,
+                exempts=descriptor.exempts,
             )
             for key in keys
         )

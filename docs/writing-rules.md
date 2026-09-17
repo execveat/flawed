@@ -278,6 +278,294 @@ is treated as unproven, never as safe — consistent with the engine's no-fail-o
 stance. See [analysis-model.md](analysis-model.md) for how flow is computed and
 why reach depends on the scope you query from.
 
+### A `False` that is a proof: dead code under literal flags
+
+Flow is context-insensitive: a helper's value edges are shared by every caller.
+That would over-attribute provenance when one caller configures the helper with a
+literal flag that switches part of it off:
+
+```python
+def extract_token(headers_only=False):
+    token = request.headers.get("X-Api-Token")
+    if token:
+        return token
+    if headers_only:
+        return None
+    return request.args.get("token")      # cannot run when headers_only=True
+
+
+@app.post("/hook")
+def hook():
+    token = extract_token(headers_only=True)   # never reads ?token=
+    if token:
+        ...
+```
+
+Layer 2 prunes the callee lines a call provably cannot execute under its literal
+arguments, so for `/hook` `read.value.flows_to(...)` and
+`...derived_from(Query())` return `False` for the `?token=` read. That `False` is
+not "could not analyse": the engine decided the line cannot run for this call. To
+tell the two apart, ask for the trace:
+
+```python
+route = kb.routes.with_path("/hook").one()
+read = route.reachable.reads(Query(key="token")).first()   # the dead `?token=` read
+decision = route.body.conditions()[0]                      # the `if token:` test
+
+trace = read.value.trace_flow_to(decision.left)
+trace.reachable      # False
+trace.ruled_out_by   # (Location(...),) -- the call to extract_token(headers_only=True)
+trace.gaps           # read these alongside: an unresolved call can still reach the line
+```
+
+`ruled_out_by` is non-empty only when *every resolved* call on the way into the
+read's function passes a flag under which the read cannot run. A call the engine
+could not resolve, or a dynamic dispatch, may still reach it; that surfaces in
+`gaps`, which a rule must read alongside — a pruned trace with an empty `gaps` is a
+clean negative, one with gaps is a lead. (Today the `/hook` trace above carries two
+`VALUE_FLOW_INCOMPLETE` gaps naming the decorated handler, so it is a lead, not a
+clean negative.) The pruning is deliberately narrow (a bare-parameter or
+`not param` test, a parameter the callee never rebinds, a callee without
+`try`/`with`, no unknown decorator in between); anything else is left unpruned.
+`ruled_out_by` is populated on traces from `trace_flow_to`; the traces
+`trace_derived_from` returns do not carry it today.
+
+---
+
+## Decisions, exemptions and protections
+
+Some of the most useful questions about a route are not "is there a check?" but
+"can a request skip it?" — a CSRF guard registered for the whole app that a
+`before_request` hook switches off for API-token clients, a view carved out of a
+rate limit. Four pieces of the model describe that:
+
+- a **protection** is a provider-declared check (`Check`, see
+  [checks](#checks)), identified by a category string such as `"CSRF"`;
+- an **exemption** is an `Effect` whose `exempts` names the category it switches off;
+- a **decision** is a `Condition` whose outcome chooses between running with and
+  without a protection;
+- `FlowTrace.ruled_out_by` tells a pruned flow from a missing one (see above).
+
+> **Provisional.** `Route.protected_by`, `Condition.relaxes` and
+> `Condition.continues_after` are new and their behaviour may still change — treat
+> what they return as evidence to cite in a finding, not a verdict, and read the
+> [known limits](#known-limits-of-protected_by-and-relaxes) before building a rule
+> on them. `Effect.exempts` and `FlowTrace.ruled_out_by` are plain data.
+
+### Check categories
+
+A category is a free-form string a provider attaches to a check;
+`scope.checks(category)`, `Route.protected_by(category)` and `Condition.relaxes(category)`
+all match on it. A compound category lists several families joined by `|` and matches
+a query for any one of them: Flask-WTF's `form.validate_on_submit()` is declared
+`"CSRF|FORM_VALIDATION"`, so `checks("CSRF")` and `checks("FORM_VALIDATION")` both find it.
+The categories the bundled providers declare today (`flawed providers show <id>` lists
+the patterns behind each):
+
+| Family | Categories |
+|--------|------------|
+| Identity and access | `AUTHENTICATION`, `AUTHENTICATION_FRESH`, `AUTHORIZATION`, `REAUTHENTICATION`, `EMAIL_VERIFICATION`, `SOCIAL_AUTH`, `TWO_FACTOR_SETUP`, `TWO_FACTOR_VERIFY` |
+| Request protections | `CSRF`, `CSRF\|FORM_VALIDATION`, `RATE_LIMITING`, `CORS`, `SECURITY_HEADERS`, `METHOD_RESTRICTION`, `CAPTCHA`, `SESSION_FIXATION_PREVENTION`, `RESPONSE_CACHING` |
+| Input validation | `SCHEMA_VALIDATION`, `FIELD_VALIDATION`, `FORMAT_VALIDATION`, `FORM_VALIDATION`, `FILE_VALIDATION` |
+| Tokens, passwords, crypto | `TOKEN_SIGN`, `TOKEN_VERIFY`, `TOKEN_VERIFY_UNSAFE`, `PASSWORD_HASH`, `PASSWORD_VERIFY`, `HMAC_VERIFY`, `HMAC_FINALIZE`, `CONSTANT_TIME_COMPARE`, `ASYMMETRIC_SIGN`, `ASYMMETRIC_VERIFY`, `ENCRYPTION`, `DECRYPTION`, `HASH_DIGEST`, `KEY_DERIVATION`, `KEY_DERIVATION_VERIFY`, `KEY_GENERATION`, `KEY_LOADING` |
+| Sanitisers | `XSS_SANITIZATION`, `XXE_PROTECTION` |
+
+Only providers that declare `exempts` give a category an exemption side; today that is
+Flask-WTF's `csrf.exempt(...)` (`"CSRF"`). No other provider declares one, so
+`relaxes("RATE_LIMITING")` (say) has no exemption to find; it can still report a
+skipped *check*.
+
+### `Effect.exempts`
+
+`Effect.exempts` is the category an effect switches off, or `None`. Flask-WTF
+declares `csrf.exempt(view)`, `csrf.exempt(blueprint)` and `@csrf.exempt` as
+`CONFIG_WRITE` effects with `exempts="CSRF"`, so an exemption is found like any
+other effect:
+
+```python
+exemptions = [e for e in route.full_stack.effects() if e.exempts == "CSRF"]
+```
+
+An exemption made at import time and one made inside a `before_request` hook are
+the same kind of effect; what differs is *when* it runs, and that is what
+`protected_by` and `relaxes` separate.
+
+### `Route.protected_by(category)`
+
+`route.protected_by("CSRF")` returns the provider-registered `Check` that covers the
+route, or `None`. It answers "is this route covered by a protection installed for
+the whole app or group?" — Flask-WTF's `CSRFProtect(app)` (or `.init_app(app)`),
+which validates every state-changing request. It returns `None` when nothing of
+that category is registered for the route, or when the route is exempted **at
+registration**: `csrf.exempt(view)` / `csrf.exempt(blueprint)` at import time, or
+`@csrf.exempt` on the view. An exemption made *during a request* does not count here
+— that is a decision, and it is `relaxes`'s job.
+
+### `Condition.continues_after(branch)`
+
+`decision.continues_after(True)` asks whether the request goes on to run more code
+after the true arm (`False` for the false arm). It is `False` only when the engine
+proves the arm ends the request: every exit returns from the route handler (its
+response), or returns a non-`None` value from a hook the framework treats that way
+(Flask `before_request`: "if any of these functions returns a value other than
+`None`, ... further request handling is stopped"), or raises — and the arm itself
+changes no persistent state. A hook arm that returns `None` (or a bare `return`),
+an arm that falls through, or a return from a helper (whose caller continues) all
+continue. When the engine cannot tell it answers `True`, so a rule never mistakes
+an unknown for a dead end. An `abort(...)` call is not recognised as an exit.
+
+```python
+@app.before_request
+def gate():
+    if not request.headers.get("X-Api-Token"):
+        return redirect("/login")      # continues_after(True)  -> False: ends the request
+    if request.args.get("debug"):
+        return                         # continues_after(True)  -> True: None lets the handler run
+```
+
+### `Condition.relaxes(category)`
+
+`decision.relaxes("CSRF")` returns the **witness** that this decision runs some
+requests without the protection, or `None`. Two witnesses count, both read from the
+decision's branch arms:
+
+- an arm performs an **exemption** of the category — an `Effect` whose `exempts`
+  is that category — which the other arm does not (the same exemption in both arms,
+  or one made before the branch, is not this decision's);
+- one arm runs a **check** of the category that the other does not, and the request
+  goes on past the arm that skips it (`continues_after`) — a hook's
+  `if api_client(): return` followed by `csrf.protect()`. A view arm that returns its
+  response before `form.validate_on_submit()` skips the check but ends the request,
+  so it relaxes nothing.
+
+The return value is the exemption `Effect` or the skipped `Check`, so a rule can cite
+it as evidence. Query decisions from `route.full_stack.conditions()` so a lifecycle
+hook's branches are included.
+
+### Worked example: a conditional CSRF exemption
+
+Given a Flask app with a global `CSRFProtect` and a hook that exempts API-token
+clients:
+
+```python
+# app.py
+from flask import Flask, jsonify, request
+from flask_wtf import CSRFProtect
+
+app = Flask(__name__)
+csrf = CSRFProtect(app)
+
+
+def is_api_client():
+    return request.headers.get("X-Api-Token") is not None
+
+
+@app.before_request
+def api_clients_skip_csrf():
+    if is_api_client():
+        # token clients authenticate another way, so skip the CSRF check
+        csrf.exempt(app.view_functions[request.endpoint])
+
+
+@app.post("/transfer")
+def transfer():
+    return jsonify(ok=True)
+
+
+@app.post("/webhook")
+@csrf.exempt
+def webhook():
+    return jsonify(ok=True)
+```
+
+this rule reports routes that are CSRF-protected but whose protection a request-time
+decision switches off:
+
+```python
+# rules/csrf_conditional_exemption.py
+from collections.abc import Iterator
+
+from flawed import detector
+from flawed.evidence import Finding
+from flawed.repo import RepoView
+from flawed.severity import Severity
+
+
+@detector(
+    "csrf-conditional-exemption",
+    severity=Severity.LOW,
+    description="A request-time decision switches CSRF protection off for some requests",
+)
+def detect(kb: RepoView) -> Iterator[Finding]:
+    for route in kb.routes:
+        protection = route.protected_by("CSRF")
+        if protection is None:
+            continue  # never protected, or exempted at registration: nothing to relax
+        for decision in route.full_stack.conditions():
+            witness = decision.relaxes("CSRF")
+            if witness is not None:
+                yield (
+                    route.finding(f"{route.endpoint}: CSRF is relaxed for some requests")
+                    .evidence(protection, "the registered CSRF protection")
+                    .evidence(decision, "the decision")
+                    .evidence(witness, "what it switches off")
+                )
+```
+
+```text
+$ flawed scan app_dir --rules-dir "$PWD/rules" -v
+  ○ LOW      csrf-conditional-exemption  :19
+      transfer: CSRF is relaxed for some requests
+        ↳ app.py:5 the registered CSRF protection
+        ↳ app.py:14 the decision
+        ↳ app.py:16 what it switches off
+```
+
+`/webhook` is not reported: its `@csrf.exempt` happens at registration, so
+`protected_by("CSRF")` is already `None` and there is nothing left for the hook to relax.
+`route.finding(...)` attaches the route's analysis gaps to the finding
+automatically (`Finding.gaps`); when a rule reports on the strength of a negative
+(`protected_by(...) is None`), also check `route.gaps` and say so rather than treating
+an unanalysed route as unprotected.
+
+### Known limits of `protected_by` and `relaxes`
+
+These APIs report what the engine can *see*. Today they mostly err toward
+over-reporting protection:
+
+- **Exemptions applied indirectly.** `protected_by` sees `csrf.exempt(view)`,
+  `csrf.exempt(blueprint)` and `@csrf.exempt` written directly. It does not see an
+  exemption applied through a loop (`for bp in (a, b): csrf.exempt(bp)`) or a dynamic
+  lookup, so those routes still report as protected.
+- **Other libraries' exemptions.** Only Flask-WTF declares `exempts` today.
+  Flask-Limiter's `@limiter.exempt`, and exemption idioms in other frameworks, are
+  not modelled: after `limiter.init_app(app)`, a view marked `@limiter.exempt` still
+  reports `protected_by("RATE_LIMITING")`.
+- **Configuration switches.** `WTF_CSRF_ENABLED = False` (or any config that turns a
+  registered protection off) is not read; the registration still counts.
+- **Conditional registration.** `if not app.debug: CSRFProtect(app)` registers the
+  protection as if unconditional.
+- **HTTP methods.** `protected_by` does not consider the route's methods:
+  `CSRFProtect` only validates `POST`/`PUT`/`PATCH`/`DELETE`, yet a `GET`-only route
+  still reports as protected. Filter on `route.methods` yourself.
+- **Registered checks only.** `protected_by` reports provider *registrations*
+  (`CSRFProtect(app)`, `limiter.init_app(app)`), and only the registration forms a
+  provider declares: Flask-Limiter's `Limiter(..., app=app)` constructor form is not
+  one, so that route reports `None` (the one case here that under-reports). A check
+  the handler runs itself is not a registration either; find those with
+  `scope.checks(category)`.
+- **Import path.** Providers match a library symbol by the import path they declare.
+  An explicit `csrf.protect()` is recognised as a check when `CSRFProtect` comes from
+  `flask_wtf.csrf`; with `from flask_wtf import CSRFProtect` it is not recognised
+  today, so a hook's `csrf.protect()` is invisible to `scope.checks` and `relaxes`.
+
+Not every one of these surfaces as an `AnalysisGap`, so a rule built on
+`protected_by`/`relaxes` should treat a `Check` as "covered as far as the model can
+see", consult `route.gaps` and `Finding.gaps`, and keep the witness in the finding so a
+reviewer can confirm it.
+`continues_after` errs the other way — it answers `True` whenever it cannot prove the
+request ends.
+
 ---
 
 ## Building findings
@@ -314,7 +602,8 @@ lives in the type contracts under `src/flawed/`.
 
 **`Route`** — `endpoint`, `url_rule`, `methods`, `handler` (a `Function`),
 `group`, `location`; `.body` / `.reachable` / `.full_stack` (scopes),
-`.branch(method)`, `.finding(summary)`, `.source(context=3)`.
+`.branch(method)`, `.finding(summary)`, `.source(context=3)`,
+`.protected_by(category)` (provisional — [decisions and protections](#decisions-exemptions-and-protections)).
 
 **`Function`** — `fqn`, `name`, `params`, `kind`, `parent_class`,
 `parent_function`, `location`, `overloads`; `.body` / `.reachable`,
@@ -323,12 +612,13 @@ lives in the type contracts under `src/flawed/`.
 **`InputRead`** — `source` (typed `InputSource`), `access_pattern`,
 `cardinality`, `value_type`, `expression`, `function`, `location`, `.value`.
 
-**`Effect`** — `category`, `function`, `location`, `expression`, `scope`, `key`;
-`.target`, `.value`.
+**`Effect`** — `category`, `function`, `location`, `expression`, `scope`, `key`,
+`exempts` (the check category it switches off, or `None`); `.target`, `.value`.
 
 **`Condition`** — `expression`, `kind`, `operator`, `.true_branch` /
 `.false_branch`, `.left` / `.right`, `.guard` (L2's guard classification, or
-`None`). A `Predicate` is its value-producing sibling (no branches).
+`None`), `.relaxes(category)` and `.continues_after(branch)` (both provisional). A
+`Predicate` is its value-producing sibling (no branches).
 
 **`CallSite`** — `target` (a `Function` or `None`), `function`,
 `target_expression`, `arguments`, `location`, `.return_value`.

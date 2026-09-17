@@ -18,6 +18,8 @@ FQNs verified against Flask-SQLAlchemy 3.1.1 source.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from flawed._semantic.providers._base import (
     EffectCallPattern,
     FlowPropagatorPattern,
@@ -37,6 +39,14 @@ class FlaskSQLAlchemyProvider(Provider):
         library="Flask-SQLAlchemy",
         library_fqn="flask_sqlalchemy",
     )
+
+    # ``from flask_sqlalchemy import SQLAlchemy`` names the class by its public
+    # re-export; the patterns below use its defining module.  Without the alias a
+    # ``db = SQLAlchemy(app)`` instance's own methods (``db.get_or_404``,
+    # ``db.create_all``) never match.
+    fqn_aliases: ClassVar[dict[str, str]] = {
+        "flask_sqlalchemy.SQLAlchemy": "flask_sqlalchemy.extension.SQLAlchemy",
+    }
 
     # =================================================================
     # Effects: schema management + convenience queries
@@ -67,16 +77,19 @@ class FlaskSQLAlchemyProvider(Provider):
             fqn="flask_sqlalchemy.extension.SQLAlchemy.get_or_404",
             category="DB_READ",
             description="Session.get() with 404 abort on None",
+            loads_entity=True,
         ),
         EffectCallPattern(
             fqn="flask_sqlalchemy.extension.SQLAlchemy.first_or_404",
             category="DB_READ",
             description="Execute + scalar() with 404 abort on None",
+            loads_entity=True,
         ),
         EffectCallPattern(
             fqn="flask_sqlalchemy.extension.SQLAlchemy.one_or_404",
             category="DB_READ",
             description="Execute + scalar_one() with 404 abort on failure",
+            loads_entity=True,
         ),
         EffectCallPattern(
             fqn="flask_sqlalchemy.extension.SQLAlchemy.paginate",
@@ -132,16 +145,19 @@ class FlaskSQLAlchemyProvider(Provider):
             fqn="flask_sqlalchemy.query.Query.get_or_404",
             category="DB_READ",
             description="Query.get() with 404 abort on None",
+            loads_entity=True,
         ),
         EffectCallPattern(
             fqn="flask_sqlalchemy.query.Query.first_or_404",
             category="DB_READ",
             description="Query.first() with 404 abort on None",
+            loads_entity=True,
         ),
         EffectCallPattern(
             fqn="flask_sqlalchemy.query.Query.one_or_404",
             category="DB_READ",
             description="Query.one() with 404 abort on failure",
+            loads_entity=True,
         ),
         EffectCallPattern(
             fqn="flask_sqlalchemy.query.Query.paginate",

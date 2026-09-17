@@ -758,6 +758,13 @@ def _match_descriptor(  # noqa: PLR0911, PLR0912  — one return per descriptor 
         isinstance(descriptor, SecurityCheckPattern) and descriptor.kind is CheckKind.DECORATOR
     ):
         return _match_decorator_descriptor(provider, phase, descriptor, idx, aliases)
+    if isinstance(descriptor, ControlPlaneExemptionPattern):
+        # Both forms register the exemption at import time: the call
+        # ``csrf.exempt(view)`` and the decorator ``@csrf.exempt``.
+        return (
+            *_match_call_descriptor(provider, phase, descriptor, idx, aliases),
+            *_match_decorator_descriptor(provider, phase, descriptor, idx, aliases),
+        )
     if isinstance(
         descriptor,
         InputAttributePattern | EffectAttributePattern | EffectSubscriptPattern,
@@ -922,7 +929,12 @@ def _split_method_fqn(fqn: str) -> tuple[str | None, str | None]:
 def _match_decorator_descriptor(
     provider: Provider,
     phase: ProviderPhase,
-    descriptor: RouteDecorator | LifecycleDecoratorPattern | SecurityCheckPattern,
+    descriptor: (
+        RouteDecorator
+        | LifecycleDecoratorPattern
+        | SecurityCheckPattern
+        | ControlPlaneExemptionPattern
+    ),
     idx: CodeIndex,
     aliases: dict[str, str],
 ) -> tuple[ProviderMatch, ...]:

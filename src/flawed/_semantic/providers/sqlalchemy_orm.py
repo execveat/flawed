@@ -76,6 +76,7 @@ class SQLAlchemyProvider(Provider):
             fqn="sqlalchemy.orm.session.Session.flush",
             category="DB_WRITE",
             description="Write pending to DB within transaction (no commit)",
+            persists_entities=True,
         ),
         # -- Session/Connection.execute with DML type discrimination ------
         EffectCallPattern(
@@ -113,11 +114,13 @@ class SQLAlchemyProvider(Provider):
             fqn="sqlalchemy.orm.session.Session.get",
             category="DB_READ",
             description="Primary key lookup (may hit identity map)",
+            loads_entity=True,
         ),
         EffectCallPattern(
             fqn="sqlalchemy.orm.session.Session.get_one",
             category="DB_READ",
             description="Primary key lookup (raises if not found)",
+            loads_entity=True,
         ),
         EffectCallPattern(
             fqn="sqlalchemy.orm.session.Session.scalar",
@@ -149,10 +152,13 @@ class SQLAlchemyProvider(Provider):
         ),
         # -- Transaction control (Session + Connection) ------------------
         EffectCallPattern(
-            fqn=(
-                "sqlalchemy.orm.session.Session.commit",
-                "sqlalchemy.engine.base.Connection.commit",
-            ),
+            fqn="sqlalchemy.orm.session.Session.commit",
+            category="DB_WRITE",
+            description="Commit current transaction",
+            persists_entities=True,
+        ),
+        EffectCallPattern(
+            fqn="sqlalchemy.engine.base.Connection.commit",
             category="DB_WRITE",
             description="Commit current transaction",
         ),
@@ -181,6 +187,7 @@ class SQLAlchemyProvider(Provider):
             fqn="sqlalchemy.orm.query.Query.first",
             category="DB_READ",
             description="Execute query, return first result or None",
+            loads_entity=True,
         ),
         EffectCallPattern(
             fqn="sqlalchemy.orm.query.Query.all",
@@ -191,16 +198,19 @@ class SQLAlchemyProvider(Provider):
             fqn="sqlalchemy.orm.query.Query.one",
             category="DB_READ",
             description="Execute query, return exactly one (raises otherwise)",
+            loads_entity=True,
         ),
         EffectCallPattern(
             fqn="sqlalchemy.orm.query.Query.one_or_none",
             category="DB_READ",
             description="Execute query, return one or None (raises if >1)",
+            loads_entity=True,
         ),
         EffectCallPattern(
             fqn="sqlalchemy.orm.query.Query.get",
             category="DB_READ",
             description="Primary key lookup (1.x legacy)",
+            loads_entity=True,
         ),
         EffectCallPattern(
             fqn="sqlalchemy.orm.query.Query.count",

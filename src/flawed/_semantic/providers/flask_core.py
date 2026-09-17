@@ -210,12 +210,14 @@ class FlaskProvider(Provider):
             receiver_fqn="flask.globals.request",
             attribute="authorization",
             source_type="Header",
+            key="Authorization",
             description="Parsed Authorization header (may be None)",
         ),
         InputAttributePattern(
             receiver_fqn="flask.globals.request",
             attribute="access_route",
             source_type="Header",
+            key="X-Forwarded-For",
             cardinality="MULTI",
             description="X-Forwarded-For IP chain (spoofable)",
         ),
@@ -254,24 +256,28 @@ class FlaskProvider(Provider):
             receiver_fqn="flask.globals.request",
             attribute="content_type",
             source_type="Header",
+            key="Content-Type",
             description="Content-Type header value",
         ),
         InputAttributePattern(
             receiver_fqn="flask.globals.request",
             attribute="host",
             source_type="Header",
+            key="Host",
             description="Host header (spoofable without TRUSTED_HOSTS)",
         ),
         InputAttributePattern(
             receiver_fqn="flask.globals.request",
             attribute="referrer",
             source_type="Header",
+            key="Referer",
             description="Referer header (spoofable)",
         ),
         InputAttributePattern(
             receiver_fqn="flask.globals.request",
             attribute="user_agent",
             source_type="Header",
+            key="User-Agent",
             description="User-Agent header",
         ),
         InputAttributePattern(
@@ -483,6 +489,7 @@ class FlaskProvider(Provider):
             fqn="flask.Flask.before_request",
             hook_type=HookType.BEFORE_HANDLER,
             scope="global",
+            none_continues=True,
         ),
         LifecycleDecoratorPattern(
             fqn="flask.Flask.after_request",
@@ -509,6 +516,7 @@ class FlaskProvider(Provider):
             fqn="flask.Blueprint.before_request",
             hook_type=HookType.BEFORE_HANDLER,
             scope="group",
+            none_continues=True,
         ),
         LifecycleDecoratorPattern(
             fqn="flask.Blueprint.after_request",
@@ -530,6 +538,7 @@ class FlaskProvider(Provider):
             fqn="flask.Blueprint.before_app_request",
             hook_type=HookType.BEFORE_HANDLER,
             scope="global",
+            none_continues=True,
         ),
         LifecycleDecoratorPattern(
             fqn="flask.Blueprint.after_app_request",

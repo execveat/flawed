@@ -100,6 +100,10 @@ scope.sinks(kind="SQL_INJECTION")    # taint sinks
 scope.conditions()                   # branch guards along the scope
 ```
 
+Questions about protections and the decisions that can switch them off —
+`route.protected_by("CSRF")`, `condition.relaxes("CSRF")`, `effect.exempts` — are
+covered in [Writing rules](writing-rules.md#decisions-exemptions-and-protections).
+
 ## Tracing value flow
 
 Input reads and effects carry a `ValueHandle` you can follow through the call
@@ -115,6 +119,11 @@ for read in route.reachable.reads(Query()):
 `ValueHandle` also offers `.flows_from(...)` and `.derived_from(...)` for the
 reverse and for provenance across transforms. Pair flow with `scope.conditions()`
 to see whether a guard sits between a source and a sink.
+
+Those booleans collapse a `FlowTrace`. `read.value.trace_flow_to(target)` returns the
+trace itself: its `gaps` say the engine could not analyse a path (so `False` is not a
+proof), and `ruled_out_by` names the call sites whose literal flag arguments prove the
+read cannot run — see [Writing rules](writing-rules.md#value-flow).
 
 To read the underlying source for any route or function, call `.source()` — it is
 a method, not an attribute (`route.source` yields a bound method, not text), and

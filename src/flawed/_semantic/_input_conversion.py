@@ -219,6 +219,11 @@ def _convert_attribute_match(
         )
 
     container_expr = f"{fact.target_expr}.{fact.attr_name}"
+    if descriptor.key is not None:
+        # A single named input (``request.authorization`` *is* the
+        # ``Authorization`` header): its own key, never one re-derived from a
+        # following ``.get("username")`` or subscript (FLAW-435).
+        return _attribute_read(match, descriptor, function, fact, container_expr)
     containers = _container_expressions(fact, container_expr, idx)
     sibling = _find_precise_container_access(fact, containers, idx)
     if sibling is not None:
@@ -239,7 +244,18 @@ def _convert_attribute_match(
             match, descriptor, function, call, idx, functions_by_fqn
         )
 
-    source = _make_source(descriptor.source_type, None)
+    return _attribute_read(match, descriptor, function, fact, container_expr)
+
+
+def _attribute_read(
+    match: ProviderMatch,
+    descriptor: InputAttributePattern,
+    function: Function,
+    fact: AttributeAccess,
+    container_expr: str,
+) -> InputConversionResult:
+    """One whole-attribute read, keyed by the descriptor's fixed key (if any)."""
+    source = _make_source(descriptor.source_type, descriptor.key)
     if source is None:
         return _unknown_source_type_gap(match, descriptor.source_type)
     cardinality = _cardinality(match, descriptor.cardinality)
