@@ -198,3 +198,76 @@ def test_cache_clear_forces_recompute(
     runs.clear()
     _scan(target, data_dir)
     assert runs, "after `cache clear`, the next scan must recompute"
+
+
+# ── a dependency-only edit must not be served from the importer's cached results ──
+#
+# The key is per detector. Keying it on the importer's OWN file alone served the old
+# findings after only the module it imports changed (the v0 / v1 pack case).
+
+_PACK_BASE = """
+def helper() -> str:
+    return "v1"
+"""
+
+_PACK_RULE = """
+from flawed import detector
+from flawed.evidence import Finding
+from .base import helper
+
+
+@detector("pack-derived")
+def detect(repo):
+    yield Finding(route_endpoint="derived", summary=f"derived sees {helper()}")
+"""
+
+
+def _scan_pack(target: Path, data_dir: Path, pack: Path) -> Result:
+    return CliRunner().invoke(
+        cli,
+        [
+            "scan",
+            str(target),
+            "--semantic",
+            "--rules-dir",
+            str(pack),
+            "--output-format",
+            "json",
+            "--fail-on",
+            "info",
+            "--data-dir",
+            str(data_dir),
+        ],
+    )
+
+
+def _summaries(result: Result) -> list[str]:
+    assert result.exit_code == 1, result.output
+    return sorted(f["summary"] for f in json.loads(result.stdout)["findings"])
+
+
+def test_dependency_only_edit_invalidates_the_importers_cached_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: Path
+) -> None:
+    from tests.helpers.artifact_fixtures import load_fixture
+
+    runs = _install_harness(monkeypatch, load_fixture("flask_basic"))
+    data_dir = tmp_path / "data"
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    (pack / "__init__.py").write_text("")
+    (pack / "base.py").write_text(_PACK_BASE)
+    (pack / "derived.py").write_text(_PACK_RULE)
+
+    assert _summaries(_scan_pack(target, data_dir, pack)) == ["derived sees v1"]
+    assert runs == ["pack-derived"]
+
+    runs.clear()
+    assert _summaries(_scan_pack(target, data_dir, pack)) == ["derived sees v1"]
+    assert runs == [], "an unchanged rescan must be served from the cache"
+
+    # Edit ONLY the module the rule imports; derived.py is byte-identical.
+    (pack / "base.py").write_text(_PACK_BASE.replace('"v1"', '"v22"'))
+    runs.clear()
+    assert _summaries(_scan_pack(target, data_dir, pack)) == ["derived sees v22"]
+    assert runs == ["pack-derived"], "the importer must re-run when its dependency changed"

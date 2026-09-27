@@ -37,7 +37,7 @@ def _stub_rules(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         pipeline,
         "load_configured_detectors",
-        lambda _config, _files: (
+        lambda _config, _files, **_kwargs: (
             RuleDetector(rule_id="x", path=Path("x.py"), function=lambda _repo: iter(())),
         ),
     )

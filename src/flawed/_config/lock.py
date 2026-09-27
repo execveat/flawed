@@ -11,17 +11,21 @@ acquire.
 
 Properties:
 - One lock per repo (keyed by identity hash).
-- Non-blocking: if the lock cannot be taken in the requested mode, fail
-  immediately (an exclusive acquire loses to any holder; a shared acquire
-  loses only to a writer).
+- Fails fast by default: if the lock cannot be taken in the requested mode,
+  raise immediately (an exclusive acquire loses to any holder; a shared acquire
+  loses only to a writer). ``acquire(timeout=...)`` instead polls for a bounded
+  time before giving up, for callers that would rather wait than fail.
 - Automatic release on process exit (including crashes).
-- CLI-level only — the Python API assumes single-writer.
+- Shared by the CLI (``flawed scan``) and the Python API
+  (:func:`flawed._session.open_repo_view`, FLAW-402), so an API open and a scan
+  of one repo exclude each other exactly as two scans do.
 """
 
 from __future__ import annotations
 
 import fcntl
 import os
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -63,12 +67,16 @@ class RepoLock:
         self._exclusive = exclusive
         self._fd: int | None = None
 
-    def acquire(self) -> None:
+    def acquire(self, *, timeout: float = 0.0, poll_interval: float = 0.1) -> None:
         """Acquire the lock in the configured mode.
 
-        Raises ``LockHeldError`` if it cannot be taken immediately: an
-        exclusive acquire loses to *any* current holder; a shared acquire loses
-        only to an exclusive writer (other shared holders are compatible).
+        Raises ``LockHeldError`` if it cannot be taken within *timeout* seconds
+        (the default, ``0``, is a single non-blocking attempt): an exclusive
+        acquire loses to *any* current holder; a shared acquire loses only to an
+        exclusive writer (other shared holders are compatible). A positive
+        *timeout* retries every *poll_interval* seconds until the deadline --
+        polling rather than a blocking ``flock`` so the wait stays interruptible
+        and bounded.
         """
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
         # O_RDWR (not O_WRONLY): a shared lock is conceptually a reader, and an
@@ -76,11 +84,21 @@ class RepoLock:
         # platform that ties lock mode to the file's open mode.
         fd = os.open(str(self._lock_path), os.O_RDWR | os.O_CREAT, 0o644)
         mode = fcntl.LOCK_EX if self._exclusive else fcntl.LOCK_SH
+        deadline = time.monotonic() + max(timeout, 0.0)
         try:
-            fcntl.flock(fd, mode | fcntl.LOCK_NB)
-        except BlockingIOError:
+            while True:
+                try:
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise LockHeldError(self._identity) from None
+                    time.sleep(min(poll_interval, remaining))
+                else:
+                    break
+        except BaseException:
             os.close(fd)
-            raise LockHeldError(self._identity) from None
+            raise
         self._fd = fd
 
     def release(self) -> None:

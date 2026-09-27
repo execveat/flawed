@@ -21,6 +21,7 @@ from importlib.metadata import version as _pkg_version
 from typing import TYPE_CHECKING
 
 from flawed._semantic import repo_view_from_artifacts
+from flawed._session import CachePersistenceWarning
 from flawed._session import open_repo_view as _open_repo_view
 from flawed.calls import Argument, CallSite, Fn
 from flawed.conditions import Check
@@ -96,14 +97,31 @@ def open_repo(path: str, *, artifact_root: str | Path | None = None) -> RepoView
     Warns:
         RoutelessRepoWarning: if the repo has functions but zero detected
             routes (likely a wrong target path or unsupported framework).
+        CachePersistenceWarning: if the open had to build in memory without
+            using or writing the on-disk cache (see Note).  Filter it like any
+            warning: ``warnings.simplefilter("ignore", flawed.CachePersistenceWarning)``.
 
     Note:
         Repeated calls for the same unchanged tree reuse an in-process cache
-        (FLAW-132), and a tree previously scanned by the CLI is loaded from its
-        on-disk L1/L2 caches instead of being rebuilt (FLAW-378) — a fresh
-        process opens an already-scanned repo in roughly CLI-warm time.  The
-        ``artifact_root`` path bypasses both (loading committed artifacts is
-        already cheap).
+        (FLAW-132). A fresh process loads the on-disk L1/L2 caches the CLI
+        writes (FLAW-378) when the L1 cache key matches the current source --
+        roughly CLI-warm time. When the L1 cache is stale or missing, the open
+        builds the model **and persists it** (FLAW-402), so the next process
+        hits; a cold first open still pays the full build once.
+
+        Cache access follows the CLI's locking: a per-repo lock, shared for a
+        warm read and exclusive for a rebuild, so a concurrent ``flawed scan``
+        or another ``open_repo`` never sees a half-written cache. If another
+        process holds the lock, the open **waits** (up to 600 seconds, logging
+        that it is waiting). If the wait runs out, or the cache directory is not
+        writable, it builds the model in memory instead, persists nothing and
+        says so loudly -- a ``CachePersistenceWarning`` and a ``WARNING`` log
+        record; the returned view is complete either way. While an open holds
+        the exclusive lock to rebuild, a concurrent cold ``flawed scan`` of the
+        same repo fails fast with a lock-held error.
+
+        The ``artifact_root`` path bypasses all of this (loading committed
+        artifacts is already cheap).
     """
     if artifact_root is not None:
         view: RepoView = repo_view_from_artifacts(path, artifact_root)
@@ -118,6 +136,7 @@ def open_repo(path: str, *, artifact_root: str | Path | None = None) -> RepoView
 __all__ = [
     "AmbientGap",
     "Argument",
+    "CachePersistenceWarning",
     "CallSite",
     "Check",
     "Effect",

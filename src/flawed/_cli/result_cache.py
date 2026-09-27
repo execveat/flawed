@@ -44,6 +44,17 @@ The cache key combines:
   (leaf rule files are hashed individually, preserving per-rule granularity: an
   edit to one rule invalidates only that rule, while an edit to a *shared*
   ``_rules`` helper or any engine layer invalidates via the code signature).
+  A rule in a user ``--rules-dir`` additionally folds in the contents of every
+  file under its own rules root it imports, transitively
+  (:func:`flawed._cli.rules.rule_import_closure`): a rule that does
+  ``from .helpers import x`` computes different findings when only ``helpers.py``
+  changes, and keying on its own file would serve the old ones (a package member
+  also depends on the ``__init__.py`` of its enclosing packages). A loose rule with
+  no such imports, and every built-in rule, keeps the file-only key. The pipeline
+  pins this identity before importing the detector, so mid-scan edits cannot store
+  old-code findings under a new-code key. User-rule detectors without a pinned,
+  verified identity are never read from or written to the cache. Other unpinned
+  detectors retain their stateless file-only fallback.
 """
 
 from __future__ import annotations
@@ -78,8 +89,9 @@ _log = logging.getLogger("flawed.result_cache")
 # than silently mis-deserialized. "2" added the analysis-code signature input
 # (FLAW-198). "3" added the ``kind`` discriminator + timeout-marker payloads
 # (FLAW-379), so a rule that timed out is recorded and skipped warm instead of
-# re-running to the cap on every scan.
-_CACHE_FORMAT_VERSION = "3"
+# re-running to the cap on every scan. "4" rejects potentially poisoned entries
+# written before import-phase consistency checks and unpinned user-rule guards.
+_CACHE_FORMAT_VERSION = "4"
 
 #: Payload discriminator. ``findings`` is the normal per-detector result set;
 #: ``timeout`` records that the detector hit its wall-clock budget (see
@@ -169,17 +181,13 @@ def _slim_finding(rule_finding: RuleFinding) -> RuleFinding:
     )
 
 
-def _rule_file_hash(path: Path) -> str:
-    """SHA-256 of a rule file's bytes; a sentinel if it cannot be read.
+def _rule_hash(detector: RuleDetector) -> str:
+    """Use the load-time identity, or the file-only fallback for non-user rules."""
+    if detector.code_hash is not None:
+        return detector.code_hash
+    from flawed._cli.rules import _rule_file_hash
 
-    An unreadable rule file yields a sentinel that differs from any real hash,
-    so the detector reliably misses (and is recomputed) rather than colliding
-    with a stale entry.
-    """
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-    except OSError:
-        return f"unreadable:{path}"
+    return _rule_file_hash(detector.path)
 
 
 @dataclass(frozen=True)
@@ -196,6 +204,11 @@ class ResultCache:
     base_key: str
     read_enabled: bool
     write_enabled: bool
+    #: Identifies user rules, which must carry a verified load-time hash to cache.
+    #: Without config, unpinned detectors retain the file-only fallback.
+    rules_config: ResolvedConfig | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
 
     @classmethod
     def results_root(cls, data_dir: Path, identity: RepoIdentity) -> Path:
@@ -232,11 +245,30 @@ class ResultCache:
             base_key=base_key,
             read_enabled=read_enabled,
             write_enabled=write_enabled,
+            rules_config=config,
         )
 
     def _detector_key(self, detector: RuleDetector) -> str:
-        material = "\0".join((self.base_key, detector.rule_id, _rule_file_hash(detector.path)))
+        material = "\0".join((self.base_key, detector.rule_id, _rule_hash(detector)))
         return hashlib.sha256(material.encode()).hexdigest()
+
+    def _cacheable(self, detector: RuleDetector) -> bool:
+        """Reject uncertain identities and user rules that forgot to pin their code."""
+        from flawed._cli.rules import UNCACHEABLE_CODE_HASH, _user_rule_search_dirs
+
+        if detector.code_hash == UNCACHEABLE_CODE_HASH:
+            return False
+        if detector.code_hash is None and self.rules_config is not None:
+            try:
+                path = detector.path.resolve()
+                if any(
+                    path.is_relative_to(root.resolve())
+                    for root in _user_rule_search_dirs(self.rules_config)
+                ):
+                    return False
+            except OSError:
+                return False
+        return _rule_hash(detector) != UNCACHEABLE_CODE_HASH
 
     def _payload_path(self, detector: RuleDetector) -> Path:
         safe_id = _SAFE_RULE_RE.sub("_", detector.rule_id).strip("._-") or "rule"
@@ -273,7 +305,7 @@ class ResultCache:
         An empty tuple is a genuine hit (the detector ran and found nothing);
         ``None`` means recompute.
         """
-        if not self.read_enabled:
+        if not self.read_enabled or not self._cacheable(detector):
             return None
         payload = self._read_valid_payload(detector)
         if payload is None:
@@ -296,7 +328,7 @@ class ResultCache:
         so a raised budget or a code change gets a fresh attempt. Fail-closed like
         :meth:`get`: any corrupt/stale/mismatched payload reads as ``None``.
         """
-        if not self.read_enabled:
+        if not self.read_enabled or not self._cacheable(detector):
             return None
         payload = self._read_valid_payload(detector)
         if payload is None or payload.get("kind") != _KIND_TIMEOUT:
@@ -345,6 +377,8 @@ class ResultCache:
 
     def put(self, detector: RuleDetector, findings: tuple[RuleFinding, ...]) -> None:
         """Persist *findings* for *detector* atomically (no-op if writes off)."""
+        if not self.write_enabled or not self._cacheable(detector):
+            return
         self._write_payload(
             detector,
             {
@@ -362,6 +396,8 @@ class ResultCache:
         every scan (the 60s-per-warm-run collapse on a large app). Cheap and idempotent; a
         later successful :meth:`put` overwrites the marker.
         """
+        if not self.write_enabled or not self._cacheable(detector):
+            return
         self._write_payload(
             detector,
             {

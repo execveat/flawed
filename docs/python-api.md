@@ -23,6 +23,33 @@ point for navigation. It consumes the on-disk cache tiers a prior `flawed scan`
 (or `open_repo`) populated, so opening a repository that has already been scanned
 is a warm load rather than a full rebuild; repeated calls in one process reuse an
 in-process cache on top of that. Iterative exploration does not re-pay the build.
+When the cache is stale or missing, `open_repo` builds the model once and
+**persists** it (under the same per-repo lock `flawed scan` takes), so the next
+process is warm. A warm read takes the lock *shared* (any number of readers proceed
+together); a rebuild takes it *exclusive*, and while it does a concurrent
+`flawed scan` of the same repo stops at once (exit code 3, "Another flawed process is
+running"). If another process holds a conflicting lock the open waits (up to 10
+minutes, logging that it is waiting); if the wait runs out or the cache directory
+is not writable it builds in memory, persists nothing, and emits a
+`CachePersistenceWarning` plus a log warning. The returned view is complete either
+way — it just was not cached, so the next open pays the cold build again.
+
+`CachePersistenceWarning` is a `UserWarning` exported from `flawed`, so it filters
+like any other warning — for example, silence it in a batch job that knowingly opens
+a locked or read-only cache:
+
+```python
+import warnings
+
+from flawed import CachePersistenceWarning, open_repo
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", CachePersistenceWarning)
+    kb = open_repo("path/to/app")
+```
+
+`open_repo(path, artifact_root=...)` loads committed Layer 1 artifacts instead and
+bypasses the cache (and this warning) entirely.
 
 If a substantial repository yields **zero routes**, `open_repo` emits a
 `RoutelessRepoWarning` — usually the path points above the application package,

@@ -10,13 +10,14 @@ miss and recomputed — never served stale.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 from typing import TYPE_CHECKING, cast
 
 import pytest
 
 from flawed._cli.result_cache import ResultCache
-from flawed._cli.rules import RuleDetector, RuleFinding
-from flawed._config.schema import ResolvedConfig
+from flawed._cli.rules import RuleDetector, RuleFinding, RuleImportGraph, rule_code_hash
+from flawed._config.schema import ResolvedConfig, RuleConfig
 from flawed.evidence import Finding
 
 if TYPE_CHECKING:
@@ -45,6 +46,9 @@ def _write_rule(
 
 def _cache(tmp_path: Path, target: Path, **kw: object) -> ResultCache:
     config = dataclasses.replace(ResolvedConfig(), data_dir=tmp_path / "data")
+    rules_dir = kw.get("rules_dir")
+    if rules_dir is not None:
+        config = dataclasses.replace(config, rules=RuleConfig(paths=(str(rules_dir),)))
     from flawed._config.paths import RepoIdentity
 
     identity = RepoIdentity.from_path(target)
@@ -326,3 +330,164 @@ def test_format_version_mismatch_fails_closed(
     monkeypatch.setattr(rc, "_CACHE_FORMAT_VERSION", "999")
     cache2 = _cache(tmp_path, target_dir)
     assert cache2.get(det) is None  # stored under old format version -> miss
+
+
+# ── rule import closure: a dependency edit invalidates its importers (only) ─────
+
+
+def _pack(root: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return root
+
+
+_PACK = {
+    "__init__.py": "",
+    "base.py": "VALUE = 1\n",
+    "derived.py": "from .base import VALUE\n",
+    "via_lib.py": "from ._lib.util import u\n",
+    "_lib/__init__.py": "",
+    "_lib/util.py": "def u():\n    return 1\n",
+    "alone.py": "Y = 1\n",
+}
+
+
+def _pin(cache: ResultCache, detector: RuleDetector) -> RuleDetector:
+    assert cache.rules_config is not None
+    return dataclasses.replace(
+        detector, code_hash=rule_code_hash(RuleImportGraph(cache.rules_config), detector.path)
+    )
+
+
+def _stored(cache: ResultCache, pack: Path, name: str, rule_id: str) -> RuleDetector:
+    det = _pin(cache, _detector(rule_id, pack / name))
+    cache.put(det, (_finding(rule_id, pack / name, "x"),))
+    assert cache.get(det) is not None
+    return det
+
+
+def test_dependency_edit_invalidates_the_importer_not_the_dependency_free_rule(
+    tmp_path: Path, target_dir: Path
+) -> None:
+    pack = _pack(tmp_path / "pack", _PACK)
+    cache = _cache(tmp_path, target_dir, rules_dir=pack)
+    derived = _stored(cache, pack, "derived.py", "pack-derived")
+    alone = _stored(cache, pack, "alone.py", "pack-alone")
+
+    (pack / "base.py").write_text("VALUE = 2\n", encoding="utf-8")  # derived.py untouched
+
+    assert cache.get(_pin(cache, derived)) is None  # its dependency changed -> miss
+    assert cache.get(alone) is not None  # imports nothing -> still a hit
+
+
+def test_helper_package_and_init_edits_invalidate_the_importer(
+    tmp_path: Path, target_dir: Path
+) -> None:
+    """`_`-prefixed helpers and package `__init__` files are part of the closure too."""
+    pack = _pack(tmp_path / "pack", _PACK)
+    cache = _cache(tmp_path, target_dir, rules_dir=pack)
+    via_lib = _stored(cache, pack, "via_lib.py", "pack-via-lib")
+
+    (pack / "_lib" / "util.py").write_text("def u():\n    return 2\n", encoding="utf-8")
+    via_lib = _pin(cache, via_lib)
+    assert cache.get(via_lib) is None
+
+    cache.put(via_lib, (_finding("pack-via-lib", pack / "via_lib.py", "x"),))
+    assert cache.get(via_lib) is not None
+    (pack / "__init__.py").write_text("# package init changed\n", encoding="utf-8")
+    assert cache.get(_pin(cache, via_lib)) is None
+
+
+def test_transitive_dependency_edit_invalidates(tmp_path: Path, target_dir: Path) -> None:
+    pack = _pack(
+        tmp_path / "pack",
+        {
+            "__init__.py": "",
+            "a.py": "X = 1\n",
+            "b.py": "from .a import X\n",
+            "c.py": "from .b import X\n",
+        },
+    )
+    cache = _cache(tmp_path, target_dir, rules_dir=pack)
+    c = _stored(cache, pack, "c.py", "pack-c")
+    (pack / "a.py").write_text("X = 2\n", encoding="utf-8")
+    assert cache.get(_pin(cache, c)) is None
+
+
+def test_flat_dir_sibling_import_is_a_dependency(tmp_path: Path, target_dir: Path) -> None:
+    flat = _pack(
+        tmp_path / "flat",
+        {"helpers.py": "T = 1\n", "loose.py": "from helpers import T\n"},
+    )
+    cache = _cache(tmp_path, target_dir, rules_dir=flat)
+    loose = _stored(cache, flat, "loose.py", "flat-loose")
+    (flat / "helpers.py").write_text("T = 2\n", encoding="utf-8")
+    assert cache.get(_pin(cache, loose)) is None
+
+
+def test_keys_for_rules_without_pack_imports_are_unchanged(
+    tmp_path: Path, target_dir: Path
+) -> None:
+    """Import-free loose rules and rules outside the user dirs keep the file-only key."""
+    flat = _pack(
+        tmp_path / "flat",
+        {"helpers.py": "T = 1\n", "plain.py": "Z = 1\n", "loose.py": "from helpers import T\n"},
+    )
+    cache = _cache(tmp_path, target_dir, rules_dir=flat)
+
+    def file_only_key(path: Path, rule_id: str) -> str:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        material = f"{cache.base_key}\0{rule_id}\0{digest}"
+        return hashlib.sha256(material.encode()).hexdigest()
+
+    plain = flat / "plain.py"
+    assert cache._detector_key(_pin(cache, _detector("plain", plain))) == file_only_key(
+        plain, "plain"
+    )
+    elsewhere = _write_rule(tmp_path, "outside_rule.py", "from . import nothing\n")
+    assert cache._detector_key(_detector("out", elsewhere)) == file_only_key(elsewhere, "out")
+    loose = flat / "loose.py"
+    assert cache._detector_key(_pin(cache, _detector("loose", loose))) != file_only_key(
+        loose, "loose"
+    )
+
+
+def test_package_member_keys_include_the_package_init(tmp_path: Path, target_dir: Path) -> None:
+    """Importing a package member runs ``__init__``, so an edit there is a dependency edit."""
+    pack = _pack(tmp_path / "pack", _PACK)
+    cache = _cache(tmp_path, target_dir, rules_dir=pack)
+    alone = _stored(cache, pack, "alone.py", "pack-alone")
+    (pack / "__init__.py").write_text("SHARED = 2\n", encoding="utf-8")
+    assert cache.get(_pin(cache, alone)) is None
+
+
+def test_pack_location_does_not_change_the_key(tmp_path: Path, target_dir: Path) -> None:
+    """Content-only: the same pack in another directory keys identically."""
+    one = _pack(tmp_path / "one", _PACK)
+    two = _pack(tmp_path / "two", _PACK)
+    cache_one = _cache(tmp_path, target_dir, rules_dir=one)
+    cache_two = _cache(tmp_path, target_dir, rules_dir=two)
+    key_one = cache_one._detector_key(
+        _pin(cache_one, _detector("pack-derived", one / "derived.py"))
+    )
+    key_two = cache_two._detector_key(
+        _pin(cache_two, _detector("pack-derived", two / "derived.py"))
+    )
+    assert key_one == key_two
+
+
+def test_legacy_results_without_import_consistency_checks_are_rejected(
+    tmp_path: Path, target_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import flawed._cli.result_cache as rc
+
+    rule = _write_rule(tmp_path, "legacy.py")
+    detector = _detector("legacy", rule)
+    # Older producers could store old-code findings under a new-code identity.
+    with monkeypatch.context() as patch:
+        patch.setattr(rc, "_CACHE_FORMAT_VERSION", "3")
+        legacy = _cache(tmp_path, target_dir)
+        legacy.put(detector, (_finding("legacy", rule, "stale"),))
+    assert _cache(tmp_path, target_dir).get(detector) is None

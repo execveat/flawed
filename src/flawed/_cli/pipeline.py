@@ -864,7 +864,9 @@ def run_scan(  # noqa: PLR0912, PLR0915
     if semantic and not skip_index:
         resolved_rule_files = discover_rule_files(config)
         try:
-            resolved_detectors = load_configured_detectors(config, resolved_rule_files)
+            resolved_detectors = load_configured_detectors(
+                config, resolved_rule_files, pin_code=True
+            )
         except RuleExecutionError as exc:
             raise PipelineError(str(exc)) from exc
         metrics.rules_loaded = len(resolved_rule_files)
@@ -1203,7 +1205,7 @@ def _run_l3_rules(  # noqa: PLR0912, PLR0915
         rule_files = discover_rule_files(config)
     try:
         if detectors is None:
-            detectors = load_configured_detectors(config, rule_files)
+            detectors = load_configured_detectors(config, rule_files, pin_code=True)
         console.status(
             f"Running Layer 3 rules: {len(detectors)} detector(s) from {len(rule_files)} file(s)"
         )

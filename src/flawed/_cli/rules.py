@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import fnmatch
 import hashlib
+import importlib
 import importlib.util
+import keyword
 import logging
 import re
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -29,6 +33,9 @@ if TYPE_CHECKING:
 RuleFunction = Callable[["RepoView"], object]
 
 _log = logging.getLogger("flawed.rules")
+
+# Outside the SHA-256 alphabet: uncertain code identities must never become cache keys.
+UNCACHEABLE_CODE_HASH = "<uncacheable-code>"
 
 
 class RuleExecutionError(Exception):
@@ -50,6 +57,7 @@ class RuleDetector:
     rule_id: str
     path: Path
     function: RuleFunction
+    code_hash: str | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -204,19 +212,59 @@ def discover_rule_files(config: ResolvedConfig) -> tuple[RuleEntry, ...]:
 def load_configured_detectors(
     config: ResolvedConfig,
     rule_files: Iterable[RuleEntry],
+    *,
+    fresh: bool = True,
+    pin_code: bool = False,
 ) -> tuple[RuleDetector, ...]:
-    """Import rule modules and return detector functions allowed by config filters."""
+    """Import rule modules and return detector functions allowed by config filters.
+
+    With ``fresh`` (the default) the files are executed as they are on disk now, as a
+    loose-file rule always was: a package rules dir's modules cached by an earlier load
+    in this process (two scans in one interpreter, a notebook) are dropped first, all
+    of *rule_files* and their import closures at once so importers and dependencies
+    still share one copy. With ``pin_code``, each detector's cache identity is
+    captured for all candidates before any import and checked after all imports.
+    A changed or unreadable identity makes the detector uncacheable for this run. A
+    caller that manages reloads itself (the shell's ``%rerun``, which reloads a
+    changed file *and* its importers in dependency order) passes ``fresh=False``.
+    """
+    rule_files = tuple(rule_files)
+    graph = None
+    if fresh or pin_code:
+        # Importing still reports unreadable source; never pin an optimistic hash.
+        with contextlib.suppress(OSError):
+            graph = RuleImportGraph(config)
+    if fresh:
+        paths = [rule_file.path for rule_file in rule_files]
+        if graph is None:
+            invalidate_rule_modules(config, paths)
+        else:
+            invalidate_rule_closures(config, paths, graph=graph)
     detectors: list[RuleDetector] = []
     search_dirs = _user_rule_search_dirs(config)
-    for rule_file in rule_files:
-        if not _rule_file_might_match(rule_file.name, config):
-            continue
+    candidates = tuple(entry for entry in rule_files if _rule_file_might_match(entry.name, config))
+    before: dict[Path, str] = {}
+    if pin_code:
+        before = (
+            _rule_code_hashes(config, candidates, graph=graph)
+            if graph is not None
+            else {entry.path: UNCACHEABLE_CODE_HASH for entry in candidates}
+        )
+    for rule_file in candidates:
         module = _load_rule_module(rule_file.path, search_dirs)
         detectors.extend(
-            detector
+            replace(detector, code_hash=before[rule_file.path]) if pin_code else detector
             for detector in _module_detectors(module, rule_file.path)
             if _rule_id_matches(detector.rule_id, config)
         )
+    if pin_code:
+        after = _rule_code_hashes(config, candidates)
+        detectors = [
+            replace(detector, code_hash=UNCACHEABLE_CODE_HASH)
+            if detector.code_hash != after[detector.path]
+            else detector
+            for detector in detectors
+        ]
     return tuple(detectors)
 
 
@@ -484,6 +532,20 @@ def _rule_search_dirs(config: ResolvedConfig) -> tuple[Path, ...]:
 
 
 def _load_rule_module(path: Path, rule_search_dirs: tuple[Path, ...] = ()) -> ModuleType:
+    """Import one rule file and return its module.
+
+    A user ``--rules-dir`` that is a *package* (it has an ``__init__.py``) loads its
+    files as submodules of that package, so ``from .helper import x`` and
+    ``from .sub.mod import y`` work and each file exists once, under one name (see
+    :func:`_load_package_module`). Any other file -- a loose-``.py`` rules dir, a
+    built-in rule, or a file whose path is not a valid dotted name -- is exec'd
+    standalone under a flat synthetic name, exactly as before; sibling imports there
+    are plain absolute ones (the dir is on ``sys.path``).
+    """
+    member = _package_member(path, rule_search_dirs)
+    if member is not None:
+        return _load_package_module(path, *member, rule_search_dirs)
+
     module_name = _module_name(path)
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
@@ -498,6 +560,428 @@ def _load_rule_module(path: Path, rule_search_dirs: tuple[Path, ...] = ()) -> Mo
     except Exception as exc:
         raise RuleExecutionError(f"{path}: import failed: {exc}") from exc
     return module
+
+
+def _is_importable(parts: tuple[str, ...]) -> bool:
+    """Whether every component can be named in an ``import`` statement."""
+    return all(part.isidentifier() and not keyword.iskeyword(part) for part in parts)
+
+
+def _dotted_parts(
+    path: Path, root: Path, *, importable_only: bool = True
+) -> tuple[str, ...] | None:
+    """The dotted path of *path* below *root*, or ``None`` if it has none.
+
+    ``None`` when *path* is not under *root* or (with ``importable_only``) a
+    component is not an identifier (``my-rule.py``), so it cannot be named in an
+    ``import`` statement.
+    """
+    try:
+        rel = path.resolve().relative_to(root)
+    except ValueError:
+        return None
+    parts = (*rel.parts[:-1], rel.stem)
+    if importable_only and not _is_importable(parts):
+        return None
+    return parts
+
+
+def _containing_root(
+    path: Path, rule_search_dirs: Iterable[Path], *, importable_only: bool = True
+) -> tuple[Path, tuple[str, ...]] | None:
+    """The deepest user rules dir holding *path*, with *path*'s dotted parts under it."""
+    best: tuple[Path, tuple[str, ...]] | None = None
+    for search_dir in rule_search_dirs:
+        root = search_dir.resolve()
+        parts = _dotted_parts(path, root, importable_only=importable_only)
+        if parts is not None and (best is None or len(root.parts) > len(best[0].parts)):
+            best = (root, parts)
+    return best
+
+
+def _package_member(
+    path: Path, rule_search_dirs: tuple[Path, ...]
+) -> tuple[Path, tuple[str, ...]] | None:
+    """``(package root, dotted parts)`` when *path* sits in a user rules dir that is a package."""
+    member = _containing_root(path, rule_search_dirs)
+    if member is None or not (member[0] / "__init__.py").is_file():
+        return None
+    return member
+
+
+def _package_name(root: Path) -> str:
+    """Unique synthetic top-level name for the rules package rooted at *root*.
+
+    Distinct from any real module (a project's own ``rules`` package, an editable
+    install of the same directory), so the loader never shadows or double-imports it.
+    """
+    digest = hashlib.sha256(str(root).encode()).hexdigest()[:12]
+    return f"_flawed_rules_{re.sub(r'\W', '_', root.name)}_{digest}"
+
+
+def _ensure_rule_package(root: Path, name: str) -> None:
+    """Register *root* (a directory with ``__init__.py``) as package *name*, once."""
+    if name in sys.modules:
+        return
+    init = root / "__init__.py"
+    spec = importlib.util.spec_from_file_location(
+        name, init, submodule_search_locations=[str(root)]
+    )
+    if spec is None or spec.loader is None:
+        raise RuleExecutionError(f"{init}: cannot load rules package")
+    package = importlib.util.module_from_spec(spec)
+    sys.modules[name] = package
+    try:
+        spec.loader.exec_module(package)
+    except Exception as exc:
+        sys.modules.pop(name, None)
+        raise RuleExecutionError(f"{init}: import failed: {exc}") from exc
+
+
+def _load_package_module(
+    path: Path,
+    root: Path,
+    parts: tuple[str, ...],
+    rule_search_dirs: tuple[Path, ...],
+) -> ModuleType:
+    """Import *path* as ``<package>.<dotted parts>`` through the normal import system.
+
+    The import system -- not a hand-rolled ``exec`` -- resolves relative imports and
+    parent subpackages, so a rule's ``from .helper import x`` binds to the one module
+    registered under that name rather than a second copy. A module already imported
+    is returned as is; :func:`invalidate_rule_modules` is how a caller asks for a
+    fresh execution after an edit.
+    """
+    package = _package_name(root)
+    fullname = ".".join((package, *parts))
+    _ensure_rule_package(root, package)
+    if fullname not in sys.modules:
+        importlib.invalidate_caches()  # a file created since the last import must be seen
+    try:
+        return importlib.import_module(fullname)
+    except ModuleNotFoundError as exc:
+        missing = exc.name or ""
+        if missing.startswith(f"{package}."):
+            # A relative import named a file the rules package does not have.
+            raise RuleExecutionError(
+                f"{path}: import failed: no module '{missing[len(package) + 1 :]}' in the "
+                f"rules package {root} (check the relative import)"
+            ) from exc
+        raise RuleExecutionError(_unresolved_helper_message(path, exc, rule_search_dirs)) from exc
+    except Exception as exc:
+        # The synthetic package name is an implementation detail; show the directory.
+        raise RuleExecutionError(
+            f"{path}: import failed: {str(exc).replace(package, root.name)}"
+        ) from exc
+
+
+def _module_aliases(path: Path, rule_search_dirs: tuple[Path, ...]) -> tuple[str, ...]:
+    """Every ``sys.modules`` name a loaded copy of rule file *path* may live under."""
+    names = [_module_name(path)]
+    member = _containing_root(path, rule_search_dirs)
+    if member is not None:
+        root, parts = member
+        if path.name == "__init__.py":
+            parts = parts[:-1]
+        # A sibling's plain ``import helper`` binds a top-level copy (the dir is on sys.path).
+        if parts:
+            names.append(".".join(parts))
+        # Include synthetic aliases even after deletion of a package initializer.
+        names.append(".".join((_package_name(root), *parts)))
+    return tuple(names)
+
+
+def _is_rule_module(module: ModuleType, path: Path) -> bool:
+    """Whether *module* was loaded from rule file *path* (not a same-named stranger)."""
+    origin = getattr(module, "__file__", None)
+    if origin is None:
+        return False
+    try:
+        return Path(origin).resolve() == path.resolve()
+    except OSError:
+        return False
+
+
+def invalidate_rule_modules(config: ResolvedConfig, paths: Iterable[Path]) -> None:
+    """Drop the loaded modules of rule files *paths* so the next load re-executes them.
+
+    Covers each file's package submodule, its flat synthetic module, and the bare
+    top-level copy a sibling's ``import helper`` creates (only when that module really
+    came from the rule file: a rule named ``json.py`` must not evict the stdlib). The
+    submodule is also unbound from its parent package: ``from . import helper``
+    consults the parent's attribute *before* ``sys.modules``, so a leftover attribute
+    would hand an importer the old module. A module that depends on a dropped one must
+    be dropped and reloaded too -- see :func:`rule_reload_order`.
+    """
+    search_dirs = _user_rule_search_dirs(config)
+    for path in paths:
+        for name in _module_aliases(path, search_dirs):
+            module = sys.modules.get(name)
+            if module is None:
+                continue
+            if name == _module_name(path) or name.startswith("_flawed_rules_"):
+                owned = True  # a name only this loader creates
+            else:
+                owned = _is_rule_module(module, path)
+            if not owned:
+                continue
+            del sys.modules[name]
+            parent_name, _, child = name.rpartition(".")
+            parent = sys.modules.get(parent_name) if parent_name else None
+            if parent is not None and getattr(parent, child, None) is module:
+                delattr(parent, child)
+        # Bytecode is validated by source mtime (whole seconds) + size, so an edit that
+        # keeps the size inside the second of the last compile would re-load the OLD
+        # code. Dropping the derived .pyc forces a recompile from source. User rules
+        # only: never touch the installed built-in library's bytecode.
+        if _containing_root(path, search_dirs) is not None:
+            with contextlib.suppress(OSError, NotImplementedError, ValueError):
+                Path(importlib.util.cache_from_source(str(path))).unlink(missing_ok=True)
+    importlib.invalidate_caches()
+
+
+def _direct_rule_imports(
+    path: Path,
+    parts: tuple[str, ...],
+    modules: dict[tuple[str, ...], Path],
+) -> set[Path]:
+    """Rule files (keys of *modules*) that *path* imports, found from its AST.
+
+    Resolves ``from .x import y`` / ``from . import x`` / ``from ..x import y`` against
+    the file's package position, and absolute ``import x`` / ``from x import y``
+    against the rules root (which is on ``sys.path``). A name imported from a module
+    may itself be a submodule, so both ``x`` and ``x.y`` are candidates. Imports
+    anywhere in the file count (a lazy import inside a function is still a dependency).
+    Unparseable source yields no edges; the caller's own change detection retries it.
+    For a package's ``__init__.py`` *parts* are the package's own (see :func:`_module_map`).
+    """
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError):
+        return set()
+    package_parts = parts if path.name == "__init__.py" else parts[:-1]
+    candidates: list[tuple[str, ...]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            candidates.extend(tuple(alias.name.split(".")) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                up = node.level - 1
+                if up > len(package_parts):
+                    continue
+                base = package_parts[: len(package_parts) - up]
+            else:
+                base = ()
+            target = (*base, *(node.module.split(".") if node.module else ()))
+            if node.module:
+                candidates.append(target)
+            candidates.extend((*target, alias.name) for alias in node.names if alias.name != "*")
+    found: set[Path] = set()
+    for candidate in candidates:
+        # ``import a.b.c`` loads a, a.b and a.b.c: each prefix that is a rule file counts.
+        for end in range(1, len(candidate) + 1):
+            hit = modules.get(candidate[:end])
+            if hit is not None and hit != path:
+                found.add(hit)
+    return found
+
+
+def _module_map(
+    files: Iterable[Path], search_dirs: tuple[Path, ...]
+) -> tuple[dict[Path, tuple[Path, tuple[str, ...]]], dict[Path, dict[tuple[str, ...], Path]]]:
+    """Locate *files* under the user rules dirs: ``(located, importable)``.
+
+    ``located`` maps each file to ``(root, parts)`` -- a package's ``__init__.py`` gets
+    the package's own parts -- and ``importable`` maps, per root, the dotted parts an
+    ``import`` statement can name to the file that provides them.
+    """
+    located: dict[Path, tuple[Path, tuple[str, ...]]] = {}
+    importable: dict[Path, dict[tuple[str, ...], Path]] = {}
+    for file in files:
+        path = file.resolve()
+        member = _containing_root(path, search_dirs, importable_only=False)
+        if member is None:
+            continue
+        root, parts = member
+        if path.name == "__init__.py":
+            parts = parts[:-1]
+        located[path] = (root, parts)
+        if parts and _is_importable(parts):
+            importable.setdefault(root, {})[parts] = path
+    return located, importable
+
+
+class RuleImportGraph:
+    """One import-phase snapshot of user rule files with lazily memoized import edges.
+
+    Lists the roots and builds the module map once. Each visited source is parsed
+    at most once, on first use; create a new graph to observe subsequent edits.
+    """
+
+    def __init__(self, config: ResolvedConfig) -> None:
+        search_dirs = _user_rule_search_dirs(config)
+        files = [
+            found.resolve()
+            for search_dir in search_dirs
+            if search_dir.is_dir()
+            for found in iter_python_source_files(search_dir)
+        ]
+        self._located, self._importable = _module_map(files, search_dirs)
+        self._imports: dict[Path, set[Path]] = {}
+
+    def _dependencies(self, path: Path) -> set[Path]:
+        if path not in self._imports:
+            root, parts = self._located[path]
+            dependencies = _direct_rule_imports(path, parts, self._importable.get(root, {}))
+            if (root / "__init__.py") in self._located:
+                enclosing = len(parts) if path.name == "__init__.py" else len(parts) - 1
+                dependencies.add(root / "__init__.py")
+                dependencies.update(
+                    root.joinpath(*parts[:depth]) / "__init__.py"
+                    for depth in range(1, enclosing + 1)
+                )
+            self._imports[path] = dependencies
+        return self._imports[path]
+
+    def closure(self, path: Path) -> tuple[Path, ...]:
+        """Sorted transitive dependencies, excluding *path*; empty outside user roots."""
+        start = path.resolve()
+        if start not in self._located:
+            return ()
+        seen = {start}
+        frontier = [start]
+        while frontier:
+            current = frontier.pop()
+            for dependency in self._dependencies(current):
+                if dependency in self._located and dependency not in seen:
+                    seen.add(dependency)
+                    frontier.append(dependency)
+        return tuple(sorted(seen - {start}))
+
+
+def rule_import_closure(config: ResolvedConfig, path: Path) -> tuple[Path, ...]:
+    """Every file under the user rules dirs that rule file *path* (transitively) imports.
+
+    The result excludes *path* and is sorted. It is the dependency side of the graph
+    :func:`rule_reload_order` walks the other way, and it is built from *all* Python
+    files under the user rules dirs, so ``_``-prefixed helpers and package
+    ``__init__.py`` files count. A package member also depends on the ``__init__.py``
+    of every package that encloses it (importing it runs them). Empty for a file
+    outside the user rules dirs -- built-in rules have no closure -- and stateless on
+    purpose: it re-reads the sources each call, so an edited dependency or a changed
+    import is always seen. Imports resolving only against another rules root are
+    not tracked.
+    """
+    return RuleImportGraph(config).closure(path)
+
+
+def _rule_file_hash(path: Path) -> str:
+    """SHA-256 of source bytes, or the uncacheable sentinel if unreadable."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return UNCACHEABLE_CODE_HASH
+
+
+def rule_code_hash(graph: RuleImportGraph, path: Path) -> str:
+    """Content-only cache identity for a rule and its statically resolved closure.
+
+    An import-free rule keeps its historical file-only hash. Closure contents are
+    sorted by hash, not path, so relocating a pack leaves its identity unchanged.
+    """
+    try:
+        own = _rule_file_hash(path)
+        if own == UNCACHEABLE_CODE_HASH:
+            return UNCACHEABLE_CODE_HASH
+        dependencies = graph.closure(path)
+        if not dependencies:
+            return own
+        parts = (own, *sorted(_rule_file_hash(dependency) for dependency in dependencies))
+        if UNCACHEABLE_CODE_HASH in parts:
+            return UNCACHEABLE_CODE_HASH
+        return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+    except OSError:
+        return UNCACHEABLE_CODE_HASH
+
+
+def _rule_code_hashes(
+    config: ResolvedConfig,
+    entries: Iterable[RuleEntry],
+    *,
+    graph: RuleImportGraph | None = None,
+) -> dict[Path, str]:
+    """Capture all candidate identities with one graph, failing closed on I/O."""
+    entries = tuple(entries)
+    if graph is None:
+        try:
+            graph = RuleImportGraph(config)
+        except OSError:
+            return {entry.path: UNCACHEABLE_CODE_HASH for entry in entries}
+    return {entry.path: rule_code_hash(graph, entry.path) for entry in entries}
+
+
+def invalidate_rule_closures(
+    config: ResolvedConfig, paths: Iterable[Path], *, graph: RuleImportGraph | None = None
+) -> None:
+    """Invalidate *paths* and all their user-rule dependencies in one pass."""
+    expanded = set(paths)
+    try:
+        if graph is None:
+            graph = RuleImportGraph(config)
+        for path in tuple(expanded):
+            expanded.update(graph.closure(path))
+    except OSError:
+        # The subsequent import reports unreadable source; still drop known modules.
+        pass
+    invalidate_rule_modules(config, sorted(expanded))
+
+
+def rule_reload_order(
+    config: ResolvedConfig, entries: Iterable[RuleEntry], changed: Iterable[Path]
+) -> tuple[Path, ...]:
+    """*changed* rule files plus everything that imports them, dependencies first.
+
+    A rule that imported a helper from an edited rule still holds the old helper
+    objects until it is re-executed, so a reload pass must widen from "the files
+    whose bytes changed" to their transitive importers. Returns resolved paths in an
+    order where every file follows the files it imports (ties and import cycles fall
+    back to path order), so reloading in that order re-binds each importer to the
+    already-fresh module. Only files in *entries* take part; builtin rules and files
+    outside a user rules dir are never dependents.
+    """
+    search_dirs = _user_rule_search_dirs(config)
+    located, by_root = _module_map((entry.path for entry in entries), search_dirs)
+    imports = {
+        path: _direct_rule_imports(path, parts, by_root.get(root, {}))
+        for path, (root, parts) in located.items()
+    }
+    importers: dict[Path, set[Path]] = {path: set() for path in imports}
+    for importer, dependencies in imports.items():
+        for dependency in dependencies:
+            importers[dependency].add(importer)
+
+    affected: set[Path] = set()
+    frontier = [path.resolve() for path in changed if path.resolve() in imports]
+    while frontier:
+        path = frontier.pop()
+        if path in affected:
+            continue
+        affected.add(path)
+        frontier.extend(importers[path])
+
+    # Kahn's algorithm over the affected subgraph, dependencies first.
+    order: list[Path] = []
+    pending = {path: imports[path] & affected for path in affected}
+    while pending:
+        ready = sorted(path for path, deps in pending.items() if not deps)
+        if not ready:  # an import cycle: break it deterministically
+            ready = [min(pending)]
+        for path in ready:
+            del pending[path]
+            order.append(path)
+        for deps in pending.values():
+            deps.difference_update(ready)
+    return tuple(order)
 
 
 def _unresolved_helper_message(

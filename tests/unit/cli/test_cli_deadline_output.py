@@ -130,7 +130,7 @@ def test_l3_retains_bounded_findings_and_counts_actual_total(
     monkeypatch.setattr(
         pipeline,
         "load_configured_detectors",
-        lambda _config, _rule_files: (
+        lambda _config, _rule_files, **_kwargs: (
             RuleDetector(
                 rule_id="noisy",
                 path=Path("noisy.py"),
@@ -178,7 +178,9 @@ def test_empty_rule_set_fails_fast_before_indexing(
         "discover_rule_files",
         lambda _config: (RuleEntry(name="x", path=Path("x.py")),),
     )
-    monkeypatch.setattr(pipeline, "load_configured_detectors", lambda _config, _files: ())
+    monkeypatch.setattr(
+        pipeline, "load_configured_detectors", lambda _config, _files, **_kwargs: ()
+    )
     monkeypatch.setattr(pipeline, "run_index", _fail_if_called)
     monkeypatch.setattr(pipeline, "run_semantic", _fail_if_called)
 

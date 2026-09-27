@@ -58,8 +58,11 @@ flawed scan TARGET -I '^value' -E 'flow$'   # include/exclude by regex
 
 `--rules-dir` is repeatable and overrides the built-in set, so one run can
 combine several custom rule roots. Rule-id matching is separator-insensitive
-(`-` and `_` are interchangeable). See [Writing rules](writing-rules.md) to
-author your own.
+(`-` and `_` are interchangeable). A rules directory with an `__init__.py` loads as
+a Python package, so its rule files can use relative imports
+(`from .helpers import label`); a directory of loose `.py` files loads each file
+standalone. See [Writing rules](writing-rules.md#running-your-own-rules) to author
+your own.
 
 ## Providers
 
@@ -183,8 +186,16 @@ A repo a prior `flawed scan` touched opens from its on-disk cache in roughly
 CLI-warm time (the model, L1 + L2, is loaded rather than rebuilt). The loop is:
 edit a rule file, then `%rerun` — it reloads only the files whose bytes changed
 and re-runs just those detectors, so a single-rule edit stays proportional to
-that one rule even as a pack grows, and a rule that fails to import mid-edit is
-reported (not fatal), keeping the session alive. `run()` re-runs everything.
+that one rule even as a pack grows. A file that *imports* an edited rule file is
+reloaded and re-run too (dependencies first), including edits to helpers and
+package `__init__.py` files. Tracking covers static imports within the importing
+file's own `--rules-dir` root, not dynamic imports, data files a rule reads,
+modules outside the rules dirs, or imports resolving only against another
+`--rules-dir` root. Restart the shell after changing those dependencies.
+A rule that fails to import is reported (not fatal) — mid-edit on
+`%rerun`, and equally at shell start-up, where the banner lists the failing files
+and the session comes up with the rest — keeping the session alive; `%rerun`
+retries it. `run()` re-runs everything.
 IPython powers the prompt (tab-completion, highlighting, `%rerun`) — install it
 with the `flawed[shell]` extra; without it the session degrades to the stdlib
 REPL (no `%rerun`, so iterate with `findings = run()`).
@@ -238,3 +249,11 @@ flawed config check         # validate all config files
 Layer 1 results are cached by content hash, so repeat scans of an unchanged tree
 skip extraction. The per-rule results cache (`flawed cache status|clear`) is a
 separate, content-hash-keyed memo for detector outputs.
+
+**Results cache:** a detector's key covers its rule file and every statically
+imported file resolving under its own `--rules-dir` root, including helpers,
+`_`-prefixed packages, and package `__init__.py` files. Dynamic imports
+(`importlib`, `__import__`, `exec`), project/third-party modules outside those
+roots, data files a rule reads (config, wordlists, JSON), and imports resolving
+only against another `--rules-dir` root are not tracked.
+After changing those, use `--no-cache` (no reads/writes) or `--refresh` (recompute and repopulate).

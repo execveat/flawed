@@ -15,6 +15,9 @@ import types
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+import pytest
+
+from flawed._cli.rules import RuleExecutionError
 from flawed._cli.shell import (
     ShellSession,
     _launch,
@@ -22,13 +25,12 @@ from flawed._cli.shell import (
     collection_from_rule_findings,
     open_shell_session,
 )
+from flawed._config.schema import ResolvedConfig, RuleConfig
 from flawed.findings import FindingCollection, load_findings
 from tests.helpers.artifact_fixtures import load_fixture
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
-    import pytest
+    from collections.abc import Callable, Iterator
 
     from flawed._cli.rules import RuleDetector
 
@@ -299,3 +301,299 @@ def test_rerun_is_a_noop_when_unchanged_then_drops_a_deleted_rule(tmp_path: Path
     ids = _collection_ids(after_delete.findings)
     assert ids == {"probe-a"}
     assert after_delete.after < noop.after
+
+
+# ── package rules dirs, dependency-ordered %rerun, start-up load errors ───────
+#
+# External rule packs are often packages whose files import each other
+# (``from .v0 import helper``); a shell must load them, and ``%rerun`` after
+# editing a dependency must re-bind its importers (FLAW-402 sibling work).
+
+
+@pytest.fixture(autouse=True)
+def _isolate_rule_imports() -> Iterator[None]:
+    """Rule loading mutates ``sys.path``/``sys.modules`` (by design): restore both."""
+    saved_path = sys.path[:]
+    saved_modules = set(sys.modules)
+    yield
+    sys.path[:] = saved_path
+    for name in set(sys.modules) - saved_modules:
+        del sys.modules[name]
+
+
+_BASE = """
+from flawed import detector
+from flawed.evidence import Finding
+
+def helper() -> str:
+    return "v1"
+
+@detector("pkg-base")
+def detect(repo):
+    yield Finding(route_endpoint="base", summary=f"base sees {helper()}")
+"""
+
+_DERIVED = """
+from flawed import detector
+from flawed.evidence import Finding
+from .base import helper
+
+@detector("pkg-derived")
+def detect(repo):
+    yield Finding(route_endpoint="derived", summary=f"derived sees {helper()}")
+"""
+
+
+def _pack(tmp_path: Path, **files: str) -> Path:
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    (pack / "__init__.py").write_text("")
+    for name, text in files.items():
+        (pack / f"{name}.py").write_text(text)
+    return pack
+
+
+def _summaries(collection: FindingCollection) -> dict[str, str]:
+    return {record.rule_id: record.summary for record in collection}
+
+
+def test_package_rules_dir_loads_in_the_shell(tmp_path: Path) -> None:
+    pack = _pack(tmp_path, base=_BASE, derived=_DERIVED)
+    session = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+    assert sorted(_rule_ids(session)) == ["pkg-base", "pkg-derived"]
+    assert _summaries(_findings(session)) == {
+        "pkg-base": "base sees v1",
+        "pkg-derived": "derived sees v1",
+    }
+    assert "failed to load" not in session.banner
+
+
+def test_rerun_reloads_importers_of_an_edited_dependency_in_order(tmp_path: Path) -> None:
+    """Editing ONLY the helper's file must re-run the rule that imported it, after it."""
+    pack = _pack(tmp_path, base=_BASE, derived=_DERIVED, bystander=_probe_rule("probe-bystander"))
+    session = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+    engine = session.rerun
+    assert engine is not None
+
+    (pack / "base.py").write_text(_BASE.replace('"v1"', '"v22"'))  # derived.py untouched
+    result = engine.rerun()
+
+    assert result.errors == ()
+    assert list(result.reran) == [
+        "pkg-base",
+        "pkg-derived",
+    ]  # dependency first; bystander left alone
+    assert _summaries(result.findings)["pkg-derived"] == "derived sees v22"  # NOT the stale v1
+    assert _summaries(result.findings)["pkg-base"] == "base sees v22"
+    assert "probe-bystander" in _collection_ids(result.findings)
+
+    again = engine.rerun()
+    assert again.reran == ()
+
+
+def test_rerun_of_an_importer_alone_does_not_drag_its_dependency(tmp_path: Path) -> None:
+    pack = _pack(tmp_path, base=_BASE, derived=_DERIVED)
+    session = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+    engine = session.rerun
+    assert engine is not None
+    (pack / "derived.py").write_text(_DERIVED.replace("derived sees", "DERIVED sees"))
+    assert list(engine.rerun().reran) == ["pkg-derived"]
+
+
+def test_a_broken_dependency_edit_keeps_the_last_good_results_and_retries(tmp_path: Path) -> None:
+    pack = _pack(tmp_path, base=_BASE, derived=_DERIVED)
+    session = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+    engine = session.rerun
+    assert engine is not None
+
+    (pack / "base.py").write_text("def helper(:\n")  # mid-edit syntax error
+    broken = engine.rerun()
+    assert {path.name for path, _msg in broken.errors} == {"base.py", "derived.py"}
+    assert _summaries(broken.findings) == {  # last good state kept for both
+        "pkg-base": "base sees v1",
+        "pkg-derived": "derived sees v1",
+    }
+
+    (pack / "base.py").write_text(_BASE.replace('"v1"', '"v3"'))
+    fixed = engine.rerun()
+    assert fixed.errors == ()
+    assert _summaries(fixed.findings)["pkg-derived"] == "derived sees v3"
+
+
+def test_flat_dir_sibling_edit_reloads_the_importer(tmp_path: Path) -> None:
+    """Loose-file dirs keep working, and a sibling helper edit no longer leaves a stale copy."""
+    flat = tmp_path / "flat"
+    flat.mkdir()
+    (flat / "flathelp.py").write_text('def tag():\n    return "one"\n')
+    (flat / "loose.py").write_text(
+        "from flawed import detector\nfrom flawed.evidence import Finding\n"
+        "from flathelp import tag\n\n"
+        '@detector("loose")\ndef detect(repo):\n'
+        '    yield Finding(route_endpoint="l", summary=tag())\n'
+    )
+    session = open_shell_session(tmp_path, [flat], repo_view=load_fixture(_FIXTURE))
+    engine = session.rerun
+    assert engine is not None
+    assert _summaries(_findings(session)) == {"loose": "one"}
+
+    (flat / "flathelp.py").write_text('def tag():\n    return "twice"\n')
+    result = engine.rerun()
+    assert _summaries(result.findings) == {"loose": "twice"}
+
+
+def test_start_up_import_failure_is_reported_not_fatal(tmp_path: Path) -> None:
+    pack = _pack(tmp_path, base=_BASE, broken="@detector('x'\n")
+    session = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+
+    assert _rule_ids(session) == ["pkg-base"]  # the good rule is live
+    assert _collection_ids(_findings(session)) == {"pkg-base"}
+    assert "1 rule file failed to load or run" in session.banner
+    assert "broken.py" in session.banner
+    assert "%rerun retries them" in session.banner
+
+    engine = session.rerun
+    assert engine is not None
+    still = engine.rerun()  # unchanged but never succeeded: retried, reported again
+    assert [path.name for path, _msg in still.errors] == ["broken.py"]
+
+    (pack / "broken.py").write_text(_probe_rule("probe-fixed"))
+    fixed = engine.rerun()
+    assert fixed.errors == ()
+    assert "probe-fixed" in fixed.reran
+    assert _collection_ids(fixed.findings) == {"pkg-base", "probe-fixed"}
+
+
+def test_start_up_detector_failure_is_reported_not_fatal(tmp_path: Path) -> None:
+    raising = (
+        "from flawed import detector\n\n"
+        '@detector("raises")\ndef detect(repo):\n    raise RuntimeError("boom")\n'
+    )
+    pack = _pack(tmp_path, base=_BASE, raising=raising)
+    session = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+
+    assert _collection_ids(_findings(session)) == {"pkg-base"}
+    assert "raising.py" in session.banner
+    assert "boom" in session.banner
+
+
+def test_no_run_still_reports_a_rule_that_failed_to_load(tmp_path: Path) -> None:
+    pack = _pack(tmp_path, base=_BASE, broken="raise RuntimeError('nope')\n")
+    session = open_shell_session(
+        tmp_path, [pack], repo_view=load_fixture(_FIXTURE), run_rules=False
+    )
+    assert _rule_ids(session) == ["pkg-base"]
+    assert "broken.py" in session.banner
+    assert "nope" in session.banner
+
+
+def test_a_second_session_in_one_process_runs_the_files_as_they_are_now(tmp_path: Path) -> None:
+    """Start-up never reuses a module a previous session cached for the same package dir."""
+    pack = _pack(tmp_path, base=_BASE, derived=_DERIVED)
+    first = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+    assert _summaries(_findings(first))["pkg-derived"] == "derived sees v1"
+
+    (pack / "base.py").write_text(_BASE.replace('"v1"', '"v22"'))
+    second = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+    assert _summaries(_findings(second))["pkg-derived"] == "derived sees v22"
+
+
+# ── `from . import helper`: the importer finds the module through the PARENT's attribute ──
+#
+# CPython's ``from . import x`` looks at ``getattr(package, "x")`` before
+# ``sys.modules``, so dropping only the ``sys.modules`` entry would hand an importer
+# the old module without any error.
+
+_DERIVED_DOT = """
+from flawed import detector
+from flawed.evidence import Finding
+from . import base
+
+@detector("pkg-derived")
+def detect(repo):
+    yield Finding(route_endpoint="derived", summary=f"derived sees {base.helper()}")
+"""
+
+
+def test_rerun_rebinds_a_from_dot_import_of_an_edited_dependency(tmp_path: Path) -> None:
+    pack = _pack(tmp_path, base=_BASE, derived=_DERIVED_DOT)
+    session = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+    engine = session.rerun
+    assert engine is not None
+    assert _summaries(_findings(session))["pkg-derived"] == "derived sees v1"
+
+    (pack / "base.py").write_text(_BASE.replace('"v1"', '"v22"'))
+    result = engine.rerun()
+    assert _summaries(result.findings)["pkg-derived"] == "derived sees v22"
+
+
+def test_second_session_rebinds_a_from_dot_import_whatever_the_discovery_order(
+    tmp_path: Path,
+) -> None:
+    """The importer sorts BEFORE its dependency, so it is (re)loaded first."""
+    pack = _pack(tmp_path, aderived=_DERIVED_DOT, zbase=_BASE)
+    (pack / "aderived.py").write_text(
+        _DERIVED_DOT.replace(". import base", ". import zbase as base")
+    )
+    first = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+    assert _summaries(_findings(first))["pkg-derived"] == "derived sees v1"
+
+    (pack / "zbase.py").write_text(_BASE.replace('"v1"', '"v22"'))
+    second = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+    assert _summaries(_findings(second))["pkg-derived"] == "derived sees v22"
+
+
+def test_rerun_reloads_an_importer_whose_dependency_is_filtered_out(tmp_path: Path) -> None:
+    """``--include`` can exclude the dependency's detectors; the importer must still rebind."""
+    pack = _pack(tmp_path, base=_BASE, derived=_DERIVED_DOT)
+    config = ResolvedConfig(
+        rules=RuleConfig(paths=(str(pack),), include=("derived", "pkg-derived"))
+    )
+    session = open_shell_session(tmp_path, [pack], config=config, repo_view=load_fixture(_FIXTURE))
+    engine = session.rerun
+    assert engine is not None
+    assert _summaries(_findings(session)) == {"pkg-derived": "derived sees v1"}
+
+    (pack / "base.py").write_text(_BASE.replace('"v1"', '"v22"'))
+    result = engine.rerun()
+    assert _summaries(result.findings) == {"pkg-derived": "derived sees v22"}
+
+
+def test_a_syntax_error_in_a_from_dot_dependency_is_reported_for_the_importer_too(
+    tmp_path: Path,
+) -> None:
+    pack = _pack(tmp_path, base=_BASE, derived=_DERIVED_DOT)
+    session = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+    engine = session.rerun
+    assert engine is not None
+
+    (pack / "base.py").write_text("def helper(:\n")
+    result = engine.rerun()
+    assert {path.name for path, _msg in result.errors} == {"base.py", "derived.py"}
+    assert result.reran == ()  # nothing claims to have reloaded cleanly
+
+
+def test_deleting_a_dependency_reports_the_importer_instead_of_running_deleted_code(
+    tmp_path: Path,
+) -> None:
+    pack = _pack(tmp_path, base=_BASE, derived=_DERIVED)
+    session = open_shell_session(tmp_path, [pack], repo_view=load_fixture(_FIXTURE))
+    engine = session.rerun
+    assert engine is not None
+
+    (pack / "base.py").unlink()
+    result = engine.rerun()
+
+    assert "pkg-base" in result.removed
+    assert [path.name for path, _msg in result.errors] == ["derived.py"]
+    assert "no module 'base'" in result.errors[0][1]
+    # The last good finding stays visible; the error says it is stale.
+    assert _summaries(result.findings)["pkg-derived"] == "derived sees v1"
+
+
+def test_invalid_rule_regex_is_one_config_error_not_a_failure_per_rule_file(
+    tmp_path: Path,
+) -> None:
+    pack = _pack(tmp_path, base=_BASE, derived=_DERIVED)
+    config = ResolvedConfig(rules=RuleConfig(paths=(str(pack),), include_regex=("(",)))
+    with pytest.raises(RuleExecutionError, match=r"invalid rule regex '\('"):
+        open_shell_session(tmp_path, [pack], config=config, repo_view=load_fixture(_FIXTURE))

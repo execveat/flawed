@@ -45,6 +45,8 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -55,10 +57,15 @@ from flawed._cli.explore import make_show
 from flawed._cli.output import _finding_to_dict
 from flawed._cli.rules import (
     RuleDetector,
+    RuleEntry,
     RuleExecutionError,
     RuleFinding,
+    RuleImportGraph,
     discover_rule_files,
+    invalidate_rule_closures,
+    invalidate_rule_modules,
     load_configured_detectors,
+    rule_reload_order,
     run_detectors,
 )
 from flawed._session import open_repo_view
@@ -133,9 +140,70 @@ def build_shell_config(
     return config
 
 
-def load_shell_detectors(config: ResolvedConfig) -> tuple[RuleDetector, ...]:
-    """Discover and import the detectors a shell for *config* should run."""
-    return load_configured_detectors(config, discover_rule_files(config))
+@dataclass(frozen=True)
+class RuleLoadOutcome:
+    """What a shell start-up (or ``%rerun``) load produced: detectors plus failed files.
+
+    ``errors`` pairs each rule file that could not be imported (or run) with its
+    message -- the same ``(path, message)`` shape :class:`RerunResult` reports -- so a
+    broken rule is *reported, not fatal* at start-up exactly as it is on ``%rerun``.
+    ``closure_hashes`` captures source before any import, for race-safe seeding.
+    """
+
+    detectors: tuple[RuleDetector, ...]
+    errors: tuple[tuple[Path, str], ...]
+    closure_hashes: dict[Path, dict[Path, str]] | None = dataclasses.field(
+        default=None, compare=False, repr=False
+    )
+
+
+def load_shell_detectors(config: ResolvedConfig) -> RuleLoadOutcome:
+    """Discover and import the detectors a shell for *config* should run.
+
+    Files are imported one at a time and a file that fails to import is recorded in
+    ``errors`` instead of aborting the load, so one broken rule never costs the
+    author the whole shell (``flawed scan`` keeps its fail-closed behaviour; this is
+    the interactive loop, where the fix-and-``%rerun`` path must stay reachable).
+    """
+    for pattern in (*config.rules.include_regex, *config.rules.exclude_regex):
+        try:  # a bad filter is one config error, not a failure of every rule file
+            re.compile(pattern)
+        except re.error as exc:
+            raise RuleExecutionError(f"invalid rule regex {pattern!r}: {exc}") from exc
+    detectors: list[RuleDetector] = []
+    errors: list[tuple[Path, str]] = []
+    entries = discover_rule_files(config)
+    graph = RuleImportGraph(config)
+    closure_hashes = {
+        _rule_file_key(entry.path): _rule_closure_hashes(graph, entry.path) for entry in entries
+    }
+    # A shell start-up always executes the files as they are now: a module cached by an
+    # earlier session in this process (tests, a notebook re-opening a pack) would
+    # otherwise be reused for a package rules dir.
+    invalidate_rule_closures(config, [entry.path for entry in entries], graph=graph)
+    for entry in entries:
+        try:
+            detectors.extend(load_configured_detectors(config, [entry], fresh=False))
+        except RuleExecutionError as exc:
+            errors.append((entry.path, str(exc)))
+    return RuleLoadOutcome(tuple(detectors), tuple(errors), closure_hashes)
+
+
+def _run_detectors_isolated(
+    repo: RepoView, detectors: Sequence[RuleDetector]
+) -> tuple[tuple[RuleFinding, ...], tuple[tuple[Path, str], ...]]:
+    """Run detectors file by file; a file whose detector raises is reported, not fatal."""
+    by_file: dict[Path, list[RuleDetector]] = {}
+    for det in detectors:
+        by_file.setdefault(_rule_file_key(det.path), []).append(det)
+    findings: list[RuleFinding] = []
+    errors: list[tuple[Path, str]] = []
+    for key, dets in by_file.items():
+        try:
+            findings.extend(run_detectors(repo, dets))
+        except RuleExecutionError as exc:
+            errors.append((key, str(exc)))
+    return tuple(findings), tuple(errors)
 
 
 def collection_from_rule_findings(rule_findings: Sequence[RuleFinding]) -> FindingCollection:
@@ -177,11 +245,25 @@ def _rule_file_signature(path: Path) -> str:
         return "<missing>"
 
 
+def _rule_closure_hashes(graph: RuleImportGraph, path: Path) -> dict[Path, str]:
+    """Content hashes for the rule itself and every statically resolved dependency."""
+    return {file: _rule_file_signature(file) for file in (path, *graph.closure(path))}
+
+
+def _closure_signature(hashes: dict[Path, str]) -> str:
+    """Digest paths as well as contents so a changed dependency set is visible."""
+    material = "\0".join(
+        part for path, digest in sorted(hashes.items()) for part in (str(path), digest)
+    )
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
 @dataclass
 class _FileState:
     """Per-rule-file state the rerun engine carries between passes."""
 
     signature: str
+    hashes: dict[Path, str]
     detectors: tuple[RuleDetector, ...]
     findings: tuple[RuleFinding, ...]
 
@@ -219,16 +301,19 @@ class RerunEngine:
 
     The per-detector *disk* cache (``result_cache``) is a pipeline concern; the
     shell runs detectors in-process, so the "only affected detectors" behavior
-    lives here. Each rule file carries a content signature; a ``%rerun`` reloads
-    and re-runs only the files whose bytes changed (plus new files), preserves
-    prior findings for unchanged files, and drops findings for deleted files. On
-    a large forum app a full in-process pass is already ~1s, so this keeps a
-    single-rule edit proportional to that one rule even as a rule pack grows.
+    lives here. Each rule file carries a content signature covering its static
+    import closure, including underscore helpers and package initializers. A
+    ``%rerun`` reloads affected files and their importers, dependencies first (see
+    :func:`rule_reload_order`), preserves prior findings for the rest, and drops
+    findings for deleted files. Dynamic imports, data files, and dependencies
+    resolving outside the importing file's own rules root are not tracked.
 
     A rule file that fails to import/execute mid-edit (a transient syntax error,
     a raising rule) is *reported, not fatal*: its prior findings and old
     signature are kept, so the next ``%rerun`` retries it. The authoring loop
-    must survive a broken rule.
+    must survive a broken rule -- including one that never loaded: a file that
+    failed at shell start-up has no prior state, so it is retried on every
+    ``%rerun`` until it loads.
     """
 
     def __init__(
@@ -241,6 +326,9 @@ class RerunEngine:
         self._config = config
         self._rules_dirs = tuple(rules_dirs)
         self._files: dict[Path, _FileState] = {}
+        # Shared modules keep one identity across new/retrying importers. Only a
+        # successful reload advances the record of which source was loaded.
+        self._loaded_hashes: dict[Path, str] = {}
 
     def seed(
         self,
@@ -248,27 +336,44 @@ class RerunEngine:
         findings: Sequence[RuleFinding],
         *,
         evaluated: bool,
+        failed: Sequence[Path] = (),
+        closure_hashes: dict[Path, dict[Path, str]] | None = None,
     ) -> None:
         """Record the initial run so the first ``%rerun`` is a true diff.
 
         With ``evaluated=False`` (``--no-run``) nothing is recorded, so the first
-        ``%rerun`` runs every discovered rule.
+        ``%rerun`` runs every discovered rule. Files in ``failed`` (they could not be
+        imported or run at start-up) are left unrecorded for the same reason: the first
+        ``%rerun`` retries them whether or not they were edited.
+        Use the loader's pre-import ``closure_hashes`` so edits during startup
+        remain visible; only callers without a snapshot hash at seed time.
         """
         if not evaluated:
             return
+        if closure_hashes is None:
+            graph = RuleImportGraph(self._config)
+            closure_hashes = {
+                _rule_file_key(entry.path): _rule_closure_hashes(graph, entry.path)
+                for entry in discover_rule_files(self._config)
+            }
+        failed_keys = {_rule_file_key(path) for path in failed}
         dets_by_file: dict[Path, list[RuleDetector]] = {}
         for det in detectors:
             dets_by_file.setdefault(_rule_file_key(det.path), []).append(det)
         finds_by_file: dict[Path, list[RuleFinding]] = {}
         for rf in findings:
             finds_by_file.setdefault(_rule_file_key(rf.rule_path), []).append(rf)
-        for entry in discover_rule_files(self._config):
-            key = _rule_file_key(entry.path)
+        for key, snapshot in closure_hashes.items():
+            if key in failed_keys:
+                continue
+            hashes = dict(snapshot)
             self._files[key] = _FileState(
-                signature=_rule_file_signature(entry.path),
+                signature=_closure_signature(hashes),
+                hashes=hashes,
                 detectors=tuple(dets_by_file.get(key, ())),
                 findings=tuple(finds_by_file.get(key, ())),
             )
+            self._loaded_hashes.update(hashes)
 
     @property
     def detectors(self) -> tuple[RuleDetector, ...]:
@@ -281,26 +386,67 @@ class RerunEngine:
         )
 
     def rerun(self) -> RerunResult:
-        """Reload changed rule files, re-run their detectors, return the delta."""
+        """Reload changed rule files and their importers, re-run them, return the delta.
+
+        A file is *changed* when its own or its static import closure's bytes differ
+        from the last good run (or it is new or failed last time). Helpers and package
+        initializers are tracked, but dynamic imports, data files, and dependencies
+        outside the importing file's own rules root are not. Importers reload
+        dependencies-first so each re-binds to
+        fresh code. A failed run retains its old hashes and findings for retry.
+        """
         start = time.perf_counter()
         before = sum(len(state.findings) for state in self._files.values())
         discovered = {_rule_file_key(e.path): e for e in discover_rule_files(self._config)}
+        graph = RuleImportGraph(self._config)
+        hashes = {key: _rule_closure_hashes(graph, key) for key in discovered}
+        signatures = {key: _closure_signature(values) for key, values in hashes.items()}
+
+        changed = [
+            key
+            for key in discovered
+            if (existing := self._files.get(key)) is None or existing.signature != signatures[key]
+        ]
+        # A deleted file changes its importers too: they still hold its old code, and
+        # on the next start they would fail to import. Keep it in the graph (it has
+        # no outgoing edges) so they are found, reloaded, and report that failure.
+        deleted = [key for key in self._files if key not in discovered]
+        changed.extend(deleted)
+        graph_entries = [*discovered.values(), *(RuleEntry(key.stem, key) for key in deleted)]
+        reload_order = rule_reload_order(self._config, graph_entries, changed) if changed else ()
+        stale_files: set[Path] = set(reload_order)
+        candidates: set[Path] = set()
+        for key in changed:
+            old = self._files[key].hashes if key in self._files else {}
+            new = hashes.get(key, {})
+            candidates.update(old.keys() | new.keys())
+        for path in candidates:
+            current = _rule_file_signature(path)
+            if current == "<missing>" or current != self._loaded_hashes.get(path):
+                stale_files.add(path)
+        # An unchanged intermediary helper can still hold stale imported objects.
+        # Reload it too, not just the edited dependency and the discovered rule.
+        for key in reload_order:
+            for path in hashes.get(key, {}):
+                if stale_files.intersection(graph.closure(path)):
+                    stale_files.add(path)
+        invalidate_rule_modules(self._config, sorted(stale_files))
 
         reran: list[str] = []
         errors: list[tuple[Path, str]] = []
-        for key, entry in discovered.items():
-            signature = _rule_file_signature(entry.path)
-            existing = self._files.get(key)
-            if existing is not None and existing.signature == signature:
-                continue  # unchanged — keep prior detectors + findings
+        for key in reload_order:
+            if key not in discovered:
+                continue  # deleted: dropped below, its modules are already invalidated
+            entry = discovered[key]
             try:
-                detectors = load_configured_detectors(self._config, [entry])
+                detectors = load_configured_detectors(self._config, [entry], fresh=False)
                 findings = run_detectors(self._repo, detectors)
             except RuleExecutionError as exc:
                 # Keep old state AND old signature so the next %rerun retries.
                 errors.append((entry.path, str(exc)))
                 continue
-            self._files[key] = _FileState(signature, detectors, findings)
+            self._files[key] = _FileState(signatures[key], hashes[key], detectors, findings)
+            self._loaded_hashes.update(hashes[key])
             reran.extend(det.rule_id for det in detectors)
 
         removed: list[str] = []
@@ -308,6 +454,7 @@ class RerunEngine:
             if key not in discovered:
                 dropped = self._files.pop(key)
                 removed.extend(sorted({det.rule_id for det in dropped.detectors}))
+                invalidate_rule_modules(self._config, [key])
 
         collection = self._collection()
         return RerunResult(
@@ -340,6 +487,7 @@ def build_namespace(
     open_seconds: float,
     run_seconds: float | None,
     rerun_engine: RerunEngine | None = None,
+    rule_errors: Sequence[tuple[Path, str]] = (),
 ) -> ShellSession:
     """Assemble the REPL namespace and banner. Pure — no I/O, no launch.
 
@@ -347,7 +495,9 @@ def build_namespace(
     contract is unit-testable and stable. ``run_seconds`` is ``None`` when the
     initial evaluation was skipped (``--no-run``). ``rerun_engine`` backs the
     ``%rerun`` magic (registered at launch); when present it is advertised in the
-    banner.
+    banner. ``rule_errors`` lists rule files that failed to import or run at start-up;
+    the banner reports them (a broken rule is reported, never fatal) and points at
+    ``%rerun`` as the way to retry once fixed.
     """
     import flawed
     from flawed import checks, effects, inputs, route
@@ -407,6 +557,12 @@ def build_namespace(
             "  %rerun     reload edited rule files & re-run only changed detectors "
             "(updates findings)"
         )
+    if rule_errors:
+        noun = "file" if len(rule_errors) == 1 else "files"
+        lines += ["", f"⚠ {len(rule_errors)} rule {noun} failed to load or run (shell is up):"]
+        lines.extend(f"  ⚠ {path.name}: {message}" for path, message in rule_errors)
+        if rerun_engine is not None:
+            lines.append("  fix the file(s), then %rerun retries them")
     lines += [
         "",
         "  flawed.*   the rule API   ·   inputs effects checks route  — selector namespaces",
@@ -444,7 +600,8 @@ def open_shell_session(
             target, rules_dirs, config_path=config_path, data_dir=data_dir, smoke=smoke
         )
     )
-    detectors = load_shell_detectors(cfg)
+    loaded = load_shell_detectors(cfg)
+    detectors = loaded.detectors
 
     open_start = time.perf_counter()
     view = repo_view if repo_view is not None else open_repo_view(target, config=cfg)
@@ -452,15 +609,23 @@ def open_shell_session(
 
     findings = FindingCollection(())
     raw_findings: tuple[RuleFinding, ...] = ()
+    run_errors: tuple[tuple[Path, str], ...] = ()
     run_seconds: float | None = None
     if run_rules:
         run_start = time.perf_counter()
-        raw_findings = run_detectors(view, detectors)
+        raw_findings, run_errors = _run_detectors_isolated(view, detectors)
         findings = collection_from_rule_findings(raw_findings)
         run_seconds = time.perf_counter() - run_start
 
+    rule_errors = (*loaded.errors, *run_errors)
     engine = RerunEngine(view, cfg, rules_dirs)
-    engine.seed(detectors, raw_findings, evaluated=run_rules)
+    engine.seed(
+        detectors,
+        raw_findings,
+        evaluated=run_rules,
+        failed=[path for path, _message in rule_errors],
+        closure_hashes=loaded.closure_hashes,
+    )
 
     return build_namespace(
         view,
@@ -471,6 +636,7 @@ def open_shell_session(
         open_seconds=open_seconds,
         run_seconds=run_seconds,
         rerun_engine=engine,
+        rule_errors=rule_errors,
     )
 
 
@@ -538,12 +704,18 @@ def run_shell(
     run_rules: bool = True,
 ) -> None:
     """Top-level entry: open the session for *target* and launch the REPL."""
-    session = open_shell_session(
-        target,
-        rules_dirs,
-        run_rules=run_rules,
-        config_path=config_path,
-        data_dir=data_dir,
-        smoke=smoke,
-    )
+    try:
+        session = open_shell_session(
+            target,
+            rules_dirs,
+            run_rules=run_rules,
+            config_path=config_path,
+            data_dir=data_dir,
+            smoke=smoke,
+        )
+    except RuleExecutionError as exc:
+        # Only a rule-FILTER configuration error reaches here (file failures are
+        # reported in the banner): exit with the message, not a traceback.
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
     _launch(session)

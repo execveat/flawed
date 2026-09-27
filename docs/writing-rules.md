@@ -642,6 +642,19 @@ the discovery model is deliberately simple:
   detector are never mistaken for rules.
 - The rules directory is on `sys.path`, so rules import siblings and shared
   packages with ordinary imports (no `sys.path` shim).
+- If the rules directory is a **package** (it has an `__init__.py`), its files
+  load as submodules of that package, so relative imports work between rule
+  files: `from .helpers import x`, `from .sub.mod import y`, `from ..base import z`.
+  A directory of loose `.py` files (no `__init__.py`) loads each file standalone,
+  as before — siblings there are plain absolute imports. A file whose path is not
+  a valid dotted name (`my-rule.py`) loads standalone even inside a package.
+- In `flawed shell`, `%rerun` after editing a file also reloads and re-runs the
+  rule files that import it (transitively, dependencies first), including when
+  editing an `_`-prefixed helper or a package `__init__.py`.
+  This tracks static imports within the importing file's own `--rules-dir` root,
+  not dynamic imports, data files a rule reads, modules outside the rules dirs,
+  or imports that resolve only against another `--rules-dir` root. Restart the
+  shell after changing those dependencies.
 - `_`-prefixed files and directories are **not** scanned for rules (but remain
   importable) — put shared helpers in a `_lib/` package.
 - `--rules-dir` must be an absolute path. If a configured rules directory is

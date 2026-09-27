@@ -20,6 +20,7 @@ These pin the loader mechanics directly:
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import types
 from contextlib import contextmanager
@@ -30,7 +31,10 @@ import pytest
 from flawed._cli.rules import (
     RuleExecutionError,
     discover_rule_files,
+    invalidate_rule_modules,
     load_configured_detectors,
+    rule_import_closure,
+    rule_reload_order,
 )
 from flawed._config.schema import ResolvedConfig, RuleConfig
 
@@ -256,3 +260,367 @@ def test_import_isolation_restores_syspath_and_sysmodules() -> None:
         sys.modules["_flaw398_leak"] = types.ModuleType("_flaw398_leak")
     assert sys.path == saved_path
     assert "_flaw398_leak" not in sys.modules
+
+
+# ── package rules dirs: intra-package relative imports ────────────────────────
+#
+# A ``--rules-dir`` that is a package (has ``__init__.py``) loads its files as
+# submodules of one synthetic package, so ``from .helper import x`` works and each
+# file exists once, under one name. A flat dir of loose files is unchanged.
+
+_PKG_BASE = """
+from flawed import detector
+
+def helper() -> str:
+    return "base-v1"
+
+@detector("pkg-base")
+def detect(kb):
+    return iter(())
+"""
+
+_PKG_DERIVED = """
+from flawed import detector
+from .base import helper
+
+SEEN = helper()
+
+@detector("pkg-derived")
+def detect(kb):
+    return iter(())
+"""
+
+
+def _write_pack(root: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    return root
+
+
+def _module_named(suffix: str) -> types.ModuleType:
+    found = [
+        module
+        for name, module in sys.modules.items()
+        if name.startswith("_flawed_rules_") and name.endswith(f".{suffix}")
+    ]
+    assert len(found) == 1, (suffix, [m.__name__ for m in found])
+    return found[0]
+
+
+def test_package_rules_dir_supports_relative_imports(tmp_path: Path) -> None:
+    pack = _write_pack(
+        tmp_path / "pack",
+        {"__init__.py": "", "base.py": _PKG_BASE, "derived.py": _PKG_DERIVED},
+    )
+    assert _loaded_ids(pack) == {"pkg-base", "pkg-derived"}
+    derived = _module_named("derived")
+    assert derived.__package__ == derived.__name__.rsplit(".", 1)[0]
+    assert derived.SEEN == "base-v1"
+
+
+def test_package_files_are_loaded_once_whatever_the_load_order(tmp_path: Path) -> None:
+    """An importer loaded BEFORE its dependency must bind the same module the loader keeps."""
+    pack = _write_pack(
+        tmp_path / "pack",
+        {"__init__.py": "", "base.py": _PKG_BASE, "derived.py": _PKG_DERIVED},
+    )
+    config = _config_for(pack)
+    entries = sorted(discover_rule_files(config), key=lambda e: e.name, reverse=True)
+    assert [e.name for e in entries] == ["derived", "base"]  # importer first
+    load_configured_detectors(config, entries)
+    assert _module_named("derived").helper is _module_named("base").helper
+
+
+def test_package_subpackages_and_parent_relative_imports(tmp_path: Path) -> None:
+    pack = _write_pack(
+        tmp_path / "pack",
+        {
+            "__init__.py": "",
+            "base.py": _PKG_BASE,
+            "sub/__init__.py": "",
+            "sub/inner.py": (
+                "from flawed import detector\nfrom ..base import helper\n\n"
+                '@detector("pkg-inner")\ndef detect(kb):\n    return iter(())\n'
+            ),
+        },
+    )
+    assert _loaded_ids(pack) == {"pkg-base", "pkg-inner"}
+    assert _module_named("inner").helper is _module_named("base").helper
+
+
+def test_package_dir_still_resolves_bare_helper_imports(tmp_path: Path) -> None:
+    """Back-compat: the rules dir stays on sys.path, so a pack's ``_lib`` imports still work."""
+    pack = _write_pack(
+        tmp_path / "pack",
+        {
+            "__init__.py": "",
+            "_lib/__init__.py": "",
+            "_lib/predicates.py": _LIB_PREDICATES,
+            "uses_lib.py": _RULE_USING_LIB,
+        },
+    )
+    assert _loaded_ids(pack) == {"test-rule-uses-lib"}
+
+
+def test_package_dir_names_do_not_collide_with_a_real_top_level_package(tmp_path: Path) -> None:
+    """A pack directory named like an importable package must not shadow or reuse it."""
+    pack = _write_pack(
+        tmp_path / "json",  # same name as the stdlib package
+        {"__init__.py": "", "base.py": _PKG_BASE, "derived.py": _PKG_DERIVED},
+    )
+    import json
+
+    assert _loaded_ids(pack) == {"pkg-base", "pkg-derived"}
+    assert sys.modules["json"] is json
+
+
+def test_failing_package_init_is_a_rule_load_error_and_not_left_half_registered(
+    tmp_path: Path,
+) -> None:
+    pack = _write_pack(
+        tmp_path / "pack",
+        {"__init__.py": "raise RuntimeError('bad init')\n", "base.py": _PKG_BASE},
+    )
+    config = _config_for(pack)
+    with pytest.raises(RuleExecutionError, match="bad init"):
+        load_configured_detectors(config, discover_rule_files(config))
+    assert not [n for n in sys.modules if n.startswith("_flawed_rules_")]
+
+
+def test_file_that_cannot_be_named_in_an_import_loads_flat(tmp_path: Path) -> None:
+    pack = _write_pack(
+        tmp_path / "pack",
+        {
+            "__init__.py": "",
+            "base.py": _PKG_BASE,
+            "my-rule.py": (
+                "from flawed import detector\n\n"
+                '@detector("hyphenated")\ndef detect(kb):\n    return iter(())\n'
+            ),
+        },
+    )
+    assert _loaded_ids(pack) == {"pkg-base", "hyphenated"}
+
+
+# ── rule_reload_order: which files a change drags along ───────────────────────
+
+
+def _order(pack: Path, changed: list[str]) -> list[str]:
+    config = _config_for(pack)
+    order = rule_reload_order(
+        config, discover_rule_files(config), [pack / f"{name}.py" for name in changed]
+    )
+    return [path.stem for path in order]
+
+
+def _chain_pack(tmp_path: Path) -> Path:
+    return _write_pack(
+        tmp_path / "pack",
+        {
+            "__init__.py": "",
+            "v0.py": "X = 0\n",
+            "v1.py": "from .v0 import X\n",
+            "v2.py": "from . import v1\n",  # `from . import mod` form
+            "unrelated.py": "Y = 1\n",
+        },
+    )
+
+
+def test_reload_order_widens_to_transitive_importers_dependencies_first(tmp_path: Path) -> None:
+    pack = _chain_pack(tmp_path)
+    assert _order(pack, ["v0"]) == ["v0", "v1", "v2"]
+    assert _order(pack, ["v1"]) == ["v1", "v2"]
+    assert _order(pack, ["v2"]) == ["v2"]
+    assert _order(pack, ["unrelated"]) == ["unrelated"]
+    assert _order(pack, ["v0", "unrelated"]) == ["unrelated", "v0", "v1", "v2"]
+
+
+def test_reload_order_follows_parent_relative_and_lazy_imports(tmp_path: Path) -> None:
+    pack = _write_pack(
+        tmp_path / "pack",
+        {
+            "__init__.py": "",
+            "base.py": "X = 0\n",
+            "sub/__init__.py": "",
+            "sub/inner.py": "from ..base import X\n",
+            "lazy.py": "def f():\n    from .sub import inner\n    return inner\n",
+        },
+    )
+    config = _config_for(pack)
+    order = rule_reload_order(config, discover_rule_files(config), [pack / "base.py"])
+    assert [p.stem for p in order] == ["base", "inner", "lazy"]
+
+
+def test_reload_order_follows_bare_sibling_imports_in_a_flat_dir(tmp_path: Path) -> None:
+    flat = _write_pack(
+        tmp_path / "flat",
+        {"helpers.py": "def tag():\n    return 1\n", "loose.py": "from helpers import tag\n"},
+    )
+    assert _order(flat, ["helpers"]) == ["helpers", "loose"]
+
+
+def test_reload_order_survives_cycles_and_unparseable_files(tmp_path: Path) -> None:
+    pack = _write_pack(
+        tmp_path / "pack",
+        {
+            "__init__.py": "",
+            "a.py": "from . import b\n",
+            "b.py": "from . import a\n",
+            "broken.py": "from . import a\ndef (:\n",
+        },
+    )
+    assert sorted(_order(pack, ["a"])) == ["a", "b"]  # both, once, no hang
+    assert _order(pack, ["broken"]) == ["broken"]
+
+
+def test_invalidation_defeats_stale_bytecode_for_a_same_size_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bytecode is keyed on mtime-in-seconds + size; a same-size quick edit must still win."""
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    pack = _write_pack(tmp_path / "pack", {"__init__.py": "", "base.py": _PKG_BASE})
+    config = _config_for(pack)
+    entries = discover_rule_files(config)
+    load_configured_detectors(config, entries)
+    base = pack / "base.py"
+    stat = base.stat()
+    base.write_text(base.read_text().replace("base-v1", "base-v2"))  # same size
+    os.utime(base, ns=(stat.st_atime_ns, stat.st_mtime_ns))  # same mtime: pyc looks valid
+
+    # Control: dropping only the module re-imports the OLD bytecode.
+    for name in [n for n in sys.modules if n.startswith("_flawed_rules_")]:
+        if name.endswith(".base"):
+            del sys.modules[name]
+    load_configured_detectors(config, entries, fresh=False)
+    assert _module_named("base").helper() == "base-v1"
+
+    invalidate_rule_modules(config, [base])
+    load_configured_detectors(config, entries)
+    assert _module_named("base").helper() == "base-v2"
+
+
+def test_unresolved_relative_import_names_the_missing_file_not_the_synthetic_package(
+    tmp_path: Path,
+) -> None:
+    pack = _write_pack(
+        tmp_path / "pack",
+        {"__init__.py": "", "derived.py": _PKG_DERIVED.replace(".base", ".nonexistent")},
+    )
+    config = _config_for(pack)
+    with pytest.raises(RuleExecutionError) as caught:
+        load_configured_detectors(config, discover_rule_files(config))
+    message = str(caught.value)
+    assert "no module 'nonexistent'" in message
+    assert "_flawed_rules_" not in message
+
+
+def test_unresolvable_name_from_a_package_sibling_hides_the_synthetic_package(
+    tmp_path: Path,
+) -> None:
+    pack = _write_pack(
+        tmp_path / "pack",
+        {
+            "__init__.py": "",
+            "base.py": _PKG_BASE,
+            "derived.py": _PKG_DERIVED.replace("import helper", "import no_such_helper"),
+        },
+    )
+    config = _config_for(pack)
+    with pytest.raises(RuleExecutionError) as caught:
+        load_configured_detectors(config, discover_rule_files(config))
+    message = str(caught.value)
+    assert "no_such_helper" in message
+    assert "_flawed_rules_" not in message
+
+
+def test_invalidation_never_evicts_an_unrelated_module_that_shares_a_rule_files_name(
+    tmp_path: Path,
+) -> None:
+    """A rule file named like a real top-level module must not evict that module."""
+    import json
+
+    flat = _write_pack(tmp_path / "flat", {"json.py": "X = 1\n"})
+    config = _config_for(flat)
+    discover_rule_files(config)  # puts the rules dir on sys.path, as a shell would
+    assert sys.modules["json"] is json
+    invalidate_rule_modules(config, [flat / "json.py"])
+    assert sys.modules["json"] is json
+
+
+def test_invalidation_leaves_bytecode_outside_the_user_rules_dirs_alone(tmp_path: Path) -> None:
+    """Only user rule files lose their .pyc — never the installed built-in library's."""
+    import importlib.util
+    import py_compile
+
+    outside = _write_pack(tmp_path / "outside", {"builtinish.py": "X = 1\n"}) / "builtinish.py"
+    pyc = type(outside)(importlib.util.cache_from_source(str(outside)))
+    py_compile.compile(str(outside), cfile=str(pyc))
+    assert pyc.exists()
+
+    user = _write_pack(tmp_path / "user", {"mine.py": "Y = 1\n"})
+    config = _config_for(user)
+    invalidate_rule_modules(config, [outside])
+    assert pyc.exists()  # not under a user rules dir: untouched
+
+
+def test_default_load_executes_a_package_as_it_is_on_disk_now(tmp_path: Path) -> None:
+    """Two loads in one process (two scans, a notebook) must not serve a cached module."""
+    pack = _write_pack(
+        tmp_path / "pack",
+        {"__init__.py": "", "base.py": _PKG_BASE, "derived.py": _PKG_DERIVED},
+    )
+    config = _config_for(pack)
+    load_configured_detectors(config, discover_rule_files(config))
+    assert _module_named("derived").SEEN == "base-v1"
+
+    (pack / "base.py").write_text(_PKG_BASE.replace("base-v1", "base-v22"))
+    load_configured_detectors(config, discover_rule_files(config))
+    assert _module_named("derived").SEEN == "base-v22"
+    assert _module_named("derived").helper is _module_named("base").helper  # one copy
+
+
+def test_import_closure_covers_helpers_inits_and_cycles(tmp_path: Path) -> None:
+    pack = _write_pack(
+        tmp_path / "pack",
+        {
+            "__init__.py": "",
+            "v0.py": "X = 0\n",
+            "v1.py": "from .v0 import X\nfrom ._lib.util import u\n",
+            "_lib/__init__.py": "",
+            "_lib/util.py": "def u():\n    return 1\n",
+            "sub/__init__.py": "",
+            "sub/deep.py": "from .. import v0\n",
+            "alone.py": "Y = 1\n",
+            "a.py": "from . import b\n",
+            "b.py": "from . import a\n",
+        },
+    )
+    config = _config_for(pack)
+
+    def closure(name: str) -> list[str]:
+        return [
+            str(p.relative_to(pack.resolve())) for p in rule_import_closure(config, pack / name)
+        ]
+
+    assert closure("v1.py") == ["__init__.py", "_lib/__init__.py", "_lib/util.py", "v0.py"]
+    assert closure("sub/deep.py") == ["__init__.py", "sub/__init__.py", "v0.py"]
+    assert closure("alone.py") == ["__init__.py"]
+    assert closure("a.py") == ["__init__.py", "b.py"]  # a cycle terminates
+
+
+def test_import_closure_of_a_flat_dir_and_of_files_outside_user_dirs(tmp_path: Path) -> None:
+    flat = _write_pack(
+        tmp_path / "flat",
+        {
+            "helpers.py": "T = 1\n",
+            "loose.py": "from helpers import T\n",
+            "my-rule.py": "import helpers\n",
+        },
+    )
+    outside = _write_pack(tmp_path / "outside", {"x.py": "import helpers\n"})
+    config = _config_for(flat)
+    assert [p.name for p in rule_import_closure(config, flat / "loose.py")] == ["helpers.py"]
+    assert [p.name for p in rule_import_closure(config, flat / "my-rule.py")] == ["helpers.py"]
+    assert rule_import_closure(config, outside / "x.py") == ()

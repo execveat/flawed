@@ -15,6 +15,9 @@ stays satisfied.
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from flawed._config.lock import LockHeldError, RepoLock
@@ -77,3 +80,65 @@ def test_release_frees_the_lock(tmp_path) -> None:
     second.acquire()
     second.release()
     assert second._fd is None
+
+
+# ── bounded wait (FLAW-402: the API waits for a conflicting holder) ─────────
+
+
+def test_default_acquire_stays_non_blocking(tmp_path) -> None:
+    """Without a timeout a contended acquire fails at once (the CLI contract)."""
+    identity = _identity(tmp_path)
+    state = tmp_path / "state"
+    started = time.monotonic()
+    with RepoLock(state, identity), pytest.raises(LockHeldError):
+        RepoLock(state, identity).acquire()
+    assert time.monotonic() - started < 1.0
+
+
+def test_timeout_acquire_gives_up_after_the_deadline(tmp_path) -> None:
+    """A held lock raises LockHeldError once the wait budget is spent, leaking no fd."""
+    identity = _identity(tmp_path)
+    state = tmp_path / "state"
+    waiter = RepoLock(state, identity, exclusive=False)
+    started = time.monotonic()
+    with RepoLock(state, identity, exclusive=True), pytest.raises(LockHeldError):
+        waiter.acquire(timeout=0.3, poll_interval=0.02)
+    elapsed = time.monotonic() - started
+    assert 0.3 <= elapsed < 3.0
+    assert waiter._fd is None
+
+
+def test_timeout_acquire_succeeds_when_the_holder_releases(tmp_path) -> None:
+    """A waiter obtains the lock as soon as the writer releases it (no polling lag cliff)."""
+    identity = _identity(tmp_path)
+    state = tmp_path / "state"
+    writer = RepoLock(state, identity, exclusive=True)
+    writer.acquire()
+    timer = threading.Timer(0.2, writer.release)
+    timer.start()
+    reader = RepoLock(state, identity, exclusive=False)
+    try:
+        reader.acquire(timeout=5.0, poll_interval=0.02)
+        assert reader._fd is not None
+    finally:
+        reader.release()
+        timer.join()
+
+
+def test_interrupt_while_waiting_leaks_no_descriptor(tmp_path, monkeypatch) -> None:
+    """Ctrl-C during the timed wait closes the fd and leaves the lock acquirable."""
+    identity = _identity(tmp_path)
+    state = tmp_path / "state"
+
+    def _interrupt(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    waiter = RepoLock(state, identity, exclusive=True)
+    with RepoLock(state, identity, exclusive=True):
+        monkeypatch.setattr("flawed._config.lock.time.sleep", _interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            waiter.acquire(timeout=5.0, poll_interval=0.01)
+        assert waiter._fd is None
+    after = RepoLock(state, identity, exclusive=True)
+    after.acquire()  # the interrupted waiter left nothing behind
+    after.release()
