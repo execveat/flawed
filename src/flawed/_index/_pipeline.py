@@ -51,6 +51,7 @@ from flawed._index._resolution import (
 )
 from flawed._index._structural import (
     ParsedFile,
+    _relink_subclasses,
     discover_python_files,
     extract_structural,
 )
@@ -105,7 +106,7 @@ _PIPELINE_VERSION = "0.6.2"  # AST-only L1; derived operands, branch tests, rece
 #: change is accompanied by a fingerprint move or an explicit schema decision,
 #: preserving the FLAW-198/207 anti-silent-FN guarantee that the byte-hash used
 #: to provide.
-L1_SCHEMA_VERSION = "5"
+L1_SCHEMA_VERSION = "6"
 _WRITTEN_NORMALIZED_ARTIFACTS = (
     ("functions.jsonl", "Function and method definitions."),
     ("classes.jsonl", "Class definitions with currently available structural fields."),
@@ -1280,6 +1281,12 @@ def incremental_build(  # noqa: PLR0915
                 # import validation match a full build (FLAW-120).
                 namespace_roots=namespace_roots,
                 resolution_files=all_python_files,
+                # Re-resolve against the forward-import closure too: a changed
+                # file's receivers, factories and inherited methods resolve
+                # against classes/functions/returns of the modules it imports,
+                # which the reverse-import set above does not contain.
+                resolution_context=True,
+                stats=phase,
             )
             phase["file_count"] = len(files_to_extract)
             phase["function_count"] = len(structural.functions)
@@ -1291,7 +1298,12 @@ def incremental_build(  # noqa: PLR0915
     _notify(progress, "Merging incremental records")
     with _record_phase(phase_recorder, "l1_incremental_merge") as phase:
         merged_functions = cached_functions + structural.functions
-        merged_classes = cached_classes + structural.classes
+        # Subclass links run against the import direction: a changed file that
+        # adds/removes ``class Sub(Base)`` changes the cached record of ``Base``.
+        merged_classes = _relink_subclasses(
+            cached_classes + structural.classes,
+            [str(path.relative_to(repo_root)) for path in all_python_files],
+        )
         merged_decorators = cached_decorators + structural.decorators
         merged_imports = cached_imports + structural.imports
         merged_attributes = cached_attributes + structural.attributes

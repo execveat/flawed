@@ -46,6 +46,7 @@ from flawed._index._graphs import (
     SymbolIndex,
     ValueFlowGraph,
 )
+from flawed._index._source import SourceLines
 from flawed._index._type_enrichment import TypeEnrichmentIndex
 from flawed._index._types import (
     AttributeAccess,
@@ -99,7 +100,7 @@ class CodeIndex:
         "_namespace_roots_cache",
         "_provenance",
         "_repo_root",
-        "_source_cache",
+        "_source_lines",
         "_symbols",
         "_type_enrichment",
         "_value_flow",
@@ -147,7 +148,7 @@ class CodeIndex:
         )
         self._errors = ExtractionErrorCollection(errors)
         self._provenance = provenance
-        self._source_cache: dict[str, list[str]] = {}
+        self._source_lines = SourceLines(self._repo_root)
         self._namespace_roots_cache: frozenset[str] | None = None
 
     # -- Entity collections -------------------------------------------
@@ -258,14 +259,9 @@ class CodeIndex:
 
         Returns the empty string if the file cannot be read.
         """
-        filepath = self._repo_root / location.file
-        if location.file not in self._source_cache:
-            try:
-                self._source_cache[location.file] = filepath.read_text().splitlines()
-            except (OSError, UnicodeDecodeError):
-                return ""
-
-        lines = self._source_cache[location.file]
+        lines = self._source_lines.lines(location.file)
+        if lines is None:
+            return ""
         start = max(0, location.line - 1 - context)
         end = min(len(lines), location.end_line + context)
         return "\n".join(lines[start:end])

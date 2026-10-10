@@ -26,7 +26,7 @@ from flawed._index._type_enrichment import (
 from flawed._index._types import ExtractionProvenance
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from flawed._index._type_enrichment import TypeQuery
 
@@ -574,3 +574,249 @@ class TestIncrementalFullParity:
                 f"only-incremental={inc_keys[category] - full_keys[category]}, "
                 f"only-full={full_keys[category] - inc_keys[category]}"
             )
+
+
+def _artifact_facts(normalized_dir: Path) -> dict[str, list[str]]:
+    """Every persisted normalized fact, provenance-free, as sorted canonical JSON.
+
+    Stricter than :func:`_normalized_fact_keys`: every field of every record is
+    compared (MRO chains, subclasses, resolution reasons, ...), so an
+    incremental rebuild that resolves *anything* differently from a full build
+    fails here -- extraction errors (analysis gaps) included.  ``provenance``
+    embeds the per-build artifact path and is the only field dropped.
+    """
+
+    def strip(value: object) -> object:
+        if isinstance(value, dict):
+            return {k: strip(v) for k, v in value.items() if k != "provenance"}
+        if isinstance(value, list):
+            return [strip(v) for v in value]
+        return value
+
+    facts: dict[str, list[str]] = {}
+    for jsonl in sorted(normalized_dir.glob("*.jsonl")):
+        lines = [ln for ln in jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        facts[jsonl.name] = sorted(
+            json.dumps(strip(json.loads(ln)), sort_keys=True) for ln in lines
+        )
+    return facts
+
+
+_EQUIV_MODELS = (
+    "class Base:\n"
+    "    def helper(self):\n"
+    "        return 1\n\n\n"
+    "class Auth(Base):\n"
+    "    def __init__(self):\n"
+    "        self.ok = True\n\n"
+    "    def authenticate(self):\n"
+    "        return self.helper()\n\n\n"
+    "def make():\n"
+    "    return Auth()\n"
+)
+_EQUIV_FACTORY = "from models import Auth\n\n\ndef build():\n    return Auth()\n"
+_EQUIV_APP = (
+    "from models import Auth, Base, make\n"
+    "from factory import build\n\n\n"
+    "def direct():\n"
+    "    a = Auth()\n"
+    "    return a.authenticate()\n\n\n"
+    "def via_factory():\n"
+    "    a = make()\n"
+    "    return a.authenticate()\n\n\n"
+    "def via_two_hop_factory():\n"
+    "    a = build()\n"
+    "    return a.authenticate()\n\n\n"
+    "class View(Base):\n"
+    "    def run(self):\n"
+    "        return self.helper()\n"
+)
+_EQUIV_OTHER = "from models import Base\n\n\nclass Other(Base):\n    pass\n"
+
+
+def _edit_touch_app(repo: Path) -> tuple[str, ...]:
+    (repo / "app.py").write_text(_EQUIV_APP + "\n# touched\n")
+    return ("app.py",)
+
+
+def _edit_models_method(repo: Path) -> tuple[str, ...]:
+    """Reverse direction: the class/factory file changes, callers do not."""
+    (repo / "models.py").write_text(
+        _EQUIV_MODELS.replace("def authenticate(self)", "def login(self)").replace(
+            "return self.helper()", "return 2"
+        )
+        + "\n\nclass Auth2(Auth):\n    def authenticate(self):\n        return 3\n"
+        "\n\ndef make2():\n    return Auth2()\n"
+    )
+    return ("models.py",)
+
+
+def _edit_app_new_import(repo: Path) -> tuple[str, ...]:
+    """The edit adds an import the cached facts have never seen."""
+    (repo / "plain.py").write_text(
+        "from models import Auth\n\n\ndef late():\n    a = Auth()\n    return a.authenticate()\n"
+    )
+    return ("plain.py",)
+
+
+def _edit_app_adds_subclass(repo: Path) -> tuple[str, ...]:
+    """A changed file adds a subclass of an unchanged file's class."""
+    (repo / "app.py").write_text(_EQUIV_APP + "\n\nclass Late(Auth):\n    pass\n")
+    return ("app.py",)
+
+
+def _edit_other_removes_subclass(repo: Path) -> tuple[str, ...]:
+    (repo / "other.py").write_text("def nothing():\n    return 0\n")
+    return ("other.py",)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "edit",
+    [
+        _edit_touch_app,
+        _edit_models_method,
+        _edit_app_new_import,
+        _edit_app_adds_subclass,
+        _edit_other_removes_subclass,
+    ],
+    ids=lambda fn: fn.__name__.removeprefix("_edit_"),
+)
+def test_incremental_resolution_equals_full_build(
+    tmp_path: Path, edit: Callable[[Path], tuple[str, ...]]
+) -> None:
+    """After ANY incremental rebuild, every L1 fact equals a full build.
+
+    Resolution is whole-program: a local-instance receiver (``a = Auth();
+    a.m()``), a factory (``a = make()``), and an inherited ``self.helper()``
+    in a changed file resolve against classes, functions and returns that
+    live in files the change does not touch -- in the forward-import
+    direction, which the reverse-import rebuild set does not cover.  A class
+    record's ``subclasses``/``all_subclasses`` depend on the other direction.
+    Both directions must match a from-scratch build of the same tree.
+    """
+    files = {
+        "models.py": _EQUIV_MODELS,
+        "factory.py": _EQUIV_FACTORY,
+        "app.py": _EQUIV_APP,
+        "other.py": _EQUIV_OTHER,
+        "plain.py": "def late():\n    return 0\n",
+    }
+    files.update({f"leaf{i}.py": f"def f{i}():\n    return {i}\n" for i in range(4)})
+    _assert_incremental_equals_full(tmp_path, files, edit)
+
+
+_LAYOUT_MODELS = (
+    "class Base:\n    def helper(self):\n        return 1\n\n\n"
+    "class Auth(Base):\n    def authenticate(self):\n        return self.helper()\n\n\n"
+    "def make():\n    return Auth()\n"
+)
+_LAYOUT_PKG = {
+    "pkg/__init__.py": "from .models import Auth, make\n",
+    "pkg/models.py": _LAYOUT_MODELS,
+    "pkg/views.py": (
+        "from . import models\nfrom pkg import Auth\nimport pkg.models as pm\n\n\n"
+        "def a():\n    x = Auth()\n    return x.authenticate()\n\n\n"
+        "def b():\n    y = models.make()\n    return y.authenticate()\n\n\n"
+        "def c():\n    z = pm.Auth()\n    return z.authenticate()\n"
+    ),
+}
+_LAYOUT_COND = {
+    "models.py": _LAYOUT_MODELS,
+    "app.py": (
+        "try:\n    from models import Auth\nexcept ImportError:\n    Auth = None\n\n\n"
+        "def f():\n    from models import make\n    a = make()\n    return a.authenticate()\n\n\n"
+        "def g():\n    a = Auth()\n    return a.authenticate()\n"
+    ),
+}
+_LAYOUT_STAR = {
+    "models.py": _LAYOUT_MODELS,
+    "mid.py": "from models import *\n",
+    "app.py": "from mid import Auth\n\n\ndef g():\n    a = Auth()\n    return a.authenticate()\n",
+    "broken.py": "def x(:\n",
+    "uses_broken.py": (
+        "import broken\nfrom models import Auth\n\n\ndef h():\n    return Auth().authenticate()\n"
+    ),
+}
+
+
+def _touch(rel: str) -> Callable[[Path], tuple[str, ...]]:
+    def edit(repo: Path) -> tuple[str, ...]:
+        (repo / rel).write_text((repo / rel).read_text() + "\n# touched\n")
+        return (rel,)
+
+    return edit
+
+
+def _rename_authenticate(repo: Path) -> tuple[str, ...]:
+    (repo / "pkg/models.py").write_text(_LAYOUT_MODELS.replace("def authenticate", "def login"))
+    return ("pkg/models.py",)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("files", "edit"),
+    [
+        pytest.param(_LAYOUT_PKG, _touch("pkg/views.py"), id="package-reexport-relative"),
+        pytest.param(_LAYOUT_PKG, _rename_authenticate, id="package-edit-models"),
+        pytest.param(_LAYOUT_COND, _touch("app.py"), id="conditional-and-local-import"),
+        pytest.param(_LAYOUT_STAR, _touch("app.py"), id="star-import-chain"),
+        pytest.param(_LAYOUT_STAR, _touch("uses_broken.py"), id="imports-unparsable-file"),
+    ],
+)
+def test_incremental_resolution_equals_full_build_import_forms(
+    tmp_path: Path, files: dict[str, str], edit: Callable[[Path], tuple[str, ...]]
+) -> None:
+    """The same invariant across packages, re-exports, relative, aliased,
+    conditional, function-local and star imports, and an unparsable import."""
+    _assert_incremental_equals_full(tmp_path, files, edit)
+
+
+def _assert_incremental_equals_full(
+    tmp_path: Path, files: dict[str, str], edit: Callable[[Path], tuple[str, ...]]
+) -> None:
+    repo = (tmp_path / "proj").resolve()
+    for rel, text in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    build_index(repo, artifact_root=artifact_dir, oracle=_DeterministicOracle())
+    write_cache_key(artifact_dir, content_hash="v1")
+
+    changed = edit(repo)
+    all_files = tuple(sorted(repo.rglob("*.py")))
+    inc = incremental_build(
+        repo,
+        artifact_dir,
+        FileChanges(changed=tuple(repo / rel for rel in changed), added=(), removed=()),
+        all_files,
+        oracle=_DeterministicOracle(),
+    )
+
+    full_dir = tmp_path / "full"
+    full_dir.mkdir()
+    full = build_index(repo, artifact_root=full_dir, oracle=_DeterministicOracle())
+
+    inc_facts = _artifact_facts(artifact_dir / "normalized")
+    full_facts = _artifact_facts(full_dir / "normalized")
+    assert sorted(inc_facts) == sorted(full_facts)
+    for name in sorted(full_facts):
+        only_inc = sorted(set(inc_facts[name]) - set(full_facts[name]))
+        only_full = sorted(set(full_facts[name]) - set(inc_facts[name]))
+        assert inc_facts[name] == full_facts[name], (
+            f"{name}: incremental != full build\nonly-incremental={only_inc}\n"
+            f"only-full={only_full}"
+        )
+
+    def edges(index: object) -> list[tuple[object, ...]]:
+        return sorted(
+            (
+                (e.caller_fqn, e.callee_fqn, e.resolution.value, e.unresolved_reason)
+                for e in index.call_graph.edges  # type: ignore[attr-defined]
+            ),
+            key=repr,
+        )
+
+    assert edges(inc) == edges(full)

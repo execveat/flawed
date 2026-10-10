@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import libcst as cst
 
-from flawed._index._bindings import FunctionBindings, function_bindings_at
+from flawed._index._bindings import NameScopes
 from flawed._index._parsing import parse_analyzed_module
 from flawed._index._types import (
     AliasFact,
@@ -2879,8 +2879,8 @@ class _LocalInstanceClasses:
     ) -> None:
         self._class_by_fqn = class_by_fqn
         self._function_by_fqn = function_by_fqn
-        self._repo_root = repo_root
-        self._lines_by_file: dict[str, list[str]] = {}
+        # Parses each function's bindings at most once, from one file cache.
+        self._scopes = NameScopes(function_by_fqn.values(), repo_root)
         self._bindings: dict[tuple[str, str], list[AssignmentFact]] = {}
         for assignment in output.assignments:
             if assignment.containing_function_fqn is not None:
@@ -2895,7 +2895,7 @@ class _LocalInstanceClasses:
             self._returns.setdefault(return_fact.containing_function_fqn, []).append(return_fact)
 
     def class_of(self, function: FunctionRecord, name: str) -> ClassRecord | None:
-        bound = self._function_bindings(function)
+        bound = self._scopes.bindings(function.fqn)
         if bound is None or not bound.only_assigned(name):
             return None
         bindings = self._bindings.get((function.fqn, name), ())
@@ -2906,16 +2906,6 @@ class _LocalInstanceClasses:
             return None
         (class_fqn,) = classes
         return None if class_fqn is None else self._class_by_fqn.get(class_fqn)
-
-    def _function_bindings(self, function: FunctionRecord) -> FunctionBindings | None:
-        lines = self._lines_by_file.get(function.file)
-        if lines is None:
-            try:
-                lines = (self._repo_root / function.file).read_text().splitlines()
-            except (OSError, UnicodeDecodeError):
-                lines = []
-            self._lines_by_file[function.file] = lines
-        return function_bindings_at(lines, function.location) if lines else None
 
     def _constructed_class(self, fqn: str, binding: AssignmentFact) -> str | None:
         if binding.kind not in {AssignmentKind.SIMPLE, AssignmentKind.ANNOTATED}:

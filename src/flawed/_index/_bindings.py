@@ -22,11 +22,13 @@ from __future__ import annotations
 import ast
 import textwrap
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING
+
+from flawed._index._source import SourceLines
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
+    from pathlib import Path
 
     from flawed._index._types import FunctionRecord, SourceSpan
 
@@ -295,15 +297,21 @@ class NameScopes:
     declared ``global`` (a module global) or ``nonlocal`` (an enclosing
     function's local); a name it only reads is the nearest enclosing function's
     local that binds it, else a module global or builtin.  Functions are parsed
-    lazily from the repository source and memoized.
+    lazily from the repository source, each at most once.  Pass *source* to
+    share one :class:`SourceLines` file cache with other readers.
     """
 
-    __slots__ = ("_bindings", "_lines", "_owners", "_records", "_repo_root")
+    __slots__ = ("_bindings", "_owners", "_records", "_source")
 
-    def __init__(self, functions: Iterable[FunctionRecord], repo_root: Path | str) -> None:
+    def __init__(
+        self,
+        functions: Iterable[FunctionRecord],
+        repo_root: Path | str,
+        *,
+        source: SourceLines | None = None,
+    ) -> None:
         self._records = {record.fqn: record for record in functions}
-        self._repo_root = Path(repo_root)
-        self._lines: dict[str, list[str] | None] = {}
+        self._source = SourceLines(repo_root) if source is None else source
         self._bindings: dict[str, FunctionBindings | None] = {}
         self._owners: dict[tuple[str, str], str | None | UnknownScope] = {}
 
@@ -339,7 +347,7 @@ class NameScopes:
         """The parsed bindings of *fqn*, or ``None`` without readable source."""
         if fqn not in self._bindings:
             record = self._records.get(fqn)
-            lines = self._file_lines(record.location.file) if record is not None else None
+            lines = self._source.lines(record.location.file) if record is not None else None
             self._bindings[fqn] = (
                 function_bindings_at(lines, record.location)
                 if record is not None and lines is not None
@@ -352,11 +360,3 @@ class NameScopes:
         if record is not None and record.parent_function:
             return record.parent_function
         return fqn.rpartition(".<locals>.")[0] or None
-
-    def _file_lines(self, file: str) -> list[str] | None:
-        if file not in self._lines:
-            try:
-                self._lines[file] = (self._repo_root / file).read_text().splitlines()
-            except (OSError, UnicodeDecodeError):
-                self._lines[file] = None
-        return self._lines[file]

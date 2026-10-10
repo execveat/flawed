@@ -297,6 +297,33 @@ def _apply_class_hierarchy(output: StructuralOutput) -> StructuralOutput:
     return replace(output, classes=classes)
 
 
+def _relink_subclasses(
+    classes: Sequence[ClassRecord], file_order: Sequence[str]
+) -> tuple[ClassRecord, ...]:
+    """Recompute ``subclasses``/``all_subclasses`` over a merged class set.
+
+    Every other hierarchy field (MRO, inherited methods, gaps) depends only on
+    a class's bases -- the forward-import direction, which an incremental
+    rebuild re-extracts.  Subclass links point the other way: adding or
+    removing ``class Sub(Base)`` in one file changes the record of ``Base`` in
+    an unchanged file.  Re-deriving them from the merged records, ordered the
+    way a full build visits files, makes them equal a full build's.
+    """
+    rank = {rel: index for index, rel in enumerate(file_order)}
+    ordered = tuple(sorted(classes, key=lambda class_: rank.get(class_.file, len(rank))))
+    class_by_fqn = {class_.fqn: class_ for class_ in ordered}
+    direct_subclasses = _direct_subclasses_by_base(ordered, class_by_fqn)
+    source_order = tuple(class_.fqn for class_ in ordered)
+    return tuple(
+        replace(
+            class_,
+            subclasses=direct_subclasses[class_.fqn],
+            all_subclasses=_all_subclasses(class_.fqn, direct_subclasses, source_order),
+        )
+        for class_ in ordered
+    )
+
+
 def _enrich_class_hierarchy(
     class_: ClassRecord,
     class_by_fqn: dict[str, ClassRecord],
@@ -1906,6 +1933,8 @@ def extract_structural(
     ) = None,
     namespace_roots: frozenset[str] | None = None,
     resolution_files: Sequence[Path] | None = None,
+    resolution_context: bool = False,
+    stats: MutableMapping[str, object] | None = None,
 ) -> StructuralOutput:
     """Run the structural entity pass on a repository.
 
@@ -1937,6 +1966,20 @@ def extract_structural(
         repository file set so imports that target unchanged project modules
         are not misclassified as missing when only a subset is re-extracted
         (FLAW-120).
+    resolution_context:
+        When ``True`` (the incremental path), the resolution passes also see
+        every project file in the **forward-import closure** of
+        ``python_files`` -- the modules they import, transitively, found among
+        ``resolution_files``.  Those context files are extracted only as
+        resolution input: no ``per_file_callback``, and none of their facts
+        are returned.  Resolution is whole-program -- ``a = Auth(); a.m()``,
+        ``a = make(); a.m()`` and an inherited ``self.helper()`` resolve
+        against classes, functions and ``return`` facts of the modules a file
+        imports -- so re-resolving a subset without them silently leaves its
+        call edges unresolved where a full build resolves them.
+    stats:
+        Optional mapping that receives ``context_file_count``: how many
+        forward-closure files were extracted purely as resolution context.
 
     Returns
     -------
@@ -1966,13 +2009,21 @@ def extract_structural(
     all_symbol_refs: list[SymbolRef] = []
     all_errors: list[ExtractionError] = []
 
-    for fpath in python_files:
+    worklist = _ImportClosureWorklist(
+        python_files,
+        _project_files_by_module(repo_root, resolution_files, namespace_roots)
+        if resolution_context
+        else {},
+    )
+
+    for fpath in worklist.files:
         result = _extract_file(fpath, repo_root, parsed_files, namespace_roots)
         if isinstance(result, ExtractionError):
             all_errors.append(result)
             continue
         visitor = result.visitor
-        if per_file_callback is not None:
+        worklist.follow(visitor.imports)
+        if per_file_callback is not None and worklist.is_primary(fpath):
             all_errors.extend(per_file_callback(result.parsed_file, tuple(visitor.functions)))
         all_functions.extend(visitor.functions)
         all_classes.extend(visitor.classes)
@@ -2003,6 +2054,106 @@ def extract_structural(
         symbol_refs=tuple(all_symbol_refs),
         errors=tuple(all_errors),
     )
-    return _apply_structural_resolution_passes(
+    resolved = _apply_structural_resolution_passes(
         output, repo_root, resolution_files, namespace_roots
+    )
+    if stats is not None:
+        stats["context_file_count"] = worklist.context_file_count
+    if not worklist.context_file_count:
+        return resolved
+    return _restrict_to_files(resolved, worklist.primary_rels(repo_root))
+
+
+class _ImportClosureWorklist:
+    """The files to extract: the primary files, then their forward-import closure.
+
+    With an empty module map (the default) nothing beyond the primary files is
+    ever queued.
+    """
+
+    def __init__(self, primary: Sequence[Path], path_by_module: dict[str, Path]) -> None:
+        self._primary = tuple(primary)
+        self._primary_set = frozenset(self._primary)
+        self._path_by_module = path_by_module
+        self.files: list[Path] = list(self._primary)
+        self._queued: set[Path] = set(self._primary)
+
+    def follow(self, imports: Sequence[ImportFact]) -> None:
+        """Queue every not-yet-queued project file *imports* can bind names from."""
+        if not self._path_by_module:
+            return
+        for target in _imported_project_files(imports, self._path_by_module):
+            if target not in self._queued:
+                self._queued.add(target)
+                self.files.append(target)
+
+    def is_primary(self, path: Path) -> bool:
+        return path in self._primary_set
+
+    @property
+    def context_file_count(self) -> int:
+        return len(self.files) - len(self._primary)
+
+    def primary_rels(self, repo_root: Path) -> frozenset[str]:
+        return frozenset(str(path.relative_to(repo_root)) for path in self._primary)
+
+
+def _project_files_by_module(
+    repo_root: Path,
+    files: Sequence[Path],
+    namespace_roots: frozenset[str],
+) -> dict[str, Path]:
+    """Module FQN -> project file, minted exactly as extraction mints it."""
+    path_by_module: dict[str, Path] = {}
+    for path in files:
+        module, _ = _module_fqn_for_path(path, repo_root, namespace_roots)
+        if module:
+            path_by_module.setdefault(module, path)
+    return path_by_module
+
+
+def _imported_project_files(
+    imports: Sequence[ImportFact],
+    path_by_module: dict[str, Path],
+) -> list[Path]:
+    """Project files an import list can bind names from.
+
+    ``import a.b`` and ``from a.b import c`` execute every enclosing package's
+    ``__init__`` (``a``, ``a.b``); ``from a.b import c`` may also name the
+    submodule ``a.b.c``.  Re-exports are followed by the caller's transitive
+    walk over each reached file's own imports.
+    """
+    targets: list[Path] = []
+    for fact in imports:
+        if not fact.module:
+            continue
+        parts = fact.module.split(".")
+        candidates = [".".join(parts[:i]) for i in range(1, len(parts) + 1)]
+        if fact.is_from_import:
+            candidates.extend(f"{fact.module}.{name}" for name in fact.names if name != "*")
+        for module in candidates:
+            path = path_by_module.get(module)
+            if path is not None:
+                targets.append(path)
+    return targets
+
+
+def _restrict_to_files(output: StructuralOutput, rels: frozenset[str]) -> StructuralOutput:
+    """Keep only the facts whose source file is in *rels* (drop context files)."""
+    return StructuralOutput(
+        functions=tuple(f for f in output.functions if f.file in rels),
+        classes=tuple(c for c in output.classes if c.file in rels),
+        decorators=tuple(d for d in output.decorators if d.location.file in rels),
+        call_edges=tuple(e for e in output.call_edges if e.location.file in rels),
+        attributes=tuple(a for a in output.attributes if a.location.file in rels),
+        assignments=tuple(a for a in output.assignments if a.target_location.file in rels),
+        comprehension_bindings=tuple(
+            b for b in output.comprehension_bindings if b.target_location.file in rels
+        ),
+        returns=tuple(r for r in output.returns if r.statement_location.file in rels),
+        yields=tuple(y for y in output.yields if y.statement_location.file in rels),
+        aliases=tuple(a for a in output.aliases if a.location.file in rels),
+        imports=tuple(i for i in output.imports if i.location.file in rels),
+        symbol_refs=tuple(r for r in output.symbol_refs if r.location.file in rels),
+        errors=tuple(e for e in output.errors if e.file in rels),
     )
