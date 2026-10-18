@@ -14,12 +14,15 @@ cross-function tracking.
 from __future__ import annotations
 
 import ast
+import contextlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import libcst as cst
 
 from flawed._index._types import (
+    ErrorKind,
+    ExtractionError,
     ExtractionProvenance,
     FlowKind,
     ValueFlowEdge,
@@ -35,7 +38,6 @@ if TYPE_CHECKING:
         CallEdge,
         CFGBlock,
         ComprehensionBindingFact,
-        ExtractionError,
         FunctionRecord,
         ReturnFact,
         SourceSpan,
@@ -48,7 +50,14 @@ _PASS_VERSION = "0.1.0"
 
 @dataclass(frozen=True)
 class BranchTest:
-    """A branch-test expression (``if``/``while``/ternary) from the CFG pass."""
+    """A CFG block's condition expression (see :func:`branch_tests_from_cfgs`).
+
+    The CFG pass records one for every ``if``/``elif`` and ``while`` test, a
+    ``for`` loop's iterable, a ``match`` subject and each ``case`` pattern.
+    Conditional *expressions* (``a if t else b``) are not CFG branches; their
+    test is a component of the enclosing value (see
+    :func:`_expression_component_sources`).
+    """
 
     expression: str
     """Source text of the test expression."""
@@ -58,6 +67,59 @@ class BranchTest:
 
     containing_function_fqn: str
     """FQN of the function containing the test."""
+
+
+class _Parser:
+    """Parses fact expressions for decomposition and reports every failure.
+
+    Fact expressions are source text rendered from an already-parsed module, so
+    a failure here means the edges derived from that expression are missing.
+    That is recorded as a non-fatal ``VALUE_FLOW`` :class:`ExtractionError`
+    (an ``AnalysisGap`` in Layer 2) -- never answered with a quiet empty result.
+    The fact's whole-value edge needs no parse and is still emitted.
+    """
+
+    def __init__(self) -> None:
+        self.errors: list[ExtractionError] = []
+
+    def expression(self, text: str, location: SourceSpan, role: str) -> cst.BaseExpression | None:
+        """*text* parsed as an expression, or ``None`` after reporting the failure."""
+        try:
+            return _parse_expression(text)
+        except cst.ParserSyntaxError:
+            self.report(text, location, role)
+            return None
+
+    def report(self, text: str, location: SourceSpan, role: str) -> None:
+        shown = text if len(text) <= 120 else f"{text[:117]}..."
+        self.errors.append(
+            ExtractionError(
+                file=location.file,
+                pass_name=_PASS_NAME,
+                error_kind=ErrorKind.VALUE_FLOW,
+                message=(
+                    f"Cannot parse {role} {shown!r}; the value-flow edges derived "
+                    "from its parts are missing"
+                ),
+                is_fatal=False,
+                location=location,
+            )
+        )
+
+
+def _parse_expression(text: str) -> cst.BaseExpression:
+    """Parse *text* as an expression, accepting forms that are valid only in place.
+
+    A lone generator argument (``any(x for x in xs)``), an assigned ``yield``
+    and an ``if`` test walrus are expressions Python allows unparenthesized
+    where they occur but ``parse_expression`` rejects standalone; the
+    parenthesized text is their standalone spelling.  Raises
+    :class:`libcst.ParserSyntaxError` when neither form parses.
+    """
+    try:
+        return cst.parse_expression(text)
+    except cst.ParserSyntaxError:
+        return cst.parse_expression(f"({text})")
 
 
 def _provenance() -> ExtractionProvenance:
@@ -115,6 +177,7 @@ def extract_value_flow(
         ``(edges, errors)`` — the edges and any extraction errors.
     """
     prov = _provenance()
+    parser = _Parser()
     edges: list[ValueFlowEdge] = []
 
     # 1. Assignment edges: value flows from the value expression to the target.
@@ -133,37 +196,10 @@ def extract_value_flow(
     for a in assignments:
         kind = _assignment_kind_to_flow(a.kind)
 
-        # Per-element unpacking decomposition.
         if kind == FlowKind.UNPACK:
-            pairs = _try_decompose_unpack(a.target, a.value_expression)
-            if pairs is not None:
-                for val_elem, tgt_elem in pairs:
-                    edges.append(
-                        ValueFlowEdge(
-                            source_expr=val_elem,
-                            source_location=a.value_location,
-                            target_expr=tgt_elem,
-                            target_location=a.target_location,
-                            kind=FlowKind.UNPACK,
-                            containing_function_fqn=a.containing_function_fqn,
-                            provenance=prov,
-                        )
-                    )
-                continue
-            # ``a, b = f()``: each target is an element of the value -- part of
-            # it, not all of it (TRANSFORM_INPUT), so the names are nodes too.
-            edges.extend(
-                ValueFlowEdge(
-                    source_expr=a.value_expression,
-                    source_location=a.value_location,
-                    target_expr=element,
-                    target_location=a.target_location,
-                    kind=FlowKind.TRANSFORM_INPUT,
-                    containing_function_fqn=a.containing_function_fqn,
-                    provenance=prov,
-                )
-                for element in _unpack_target_elements(a.target)
-            )
+            edges.extend(_unpack_edges(a, parser, prov))
+            continue
+        edges.extend(_store_selector_edges(a, parser, prov))
 
         edges.append(
             ValueFlowEdge(
@@ -177,6 +213,9 @@ def extract_value_flow(
             )
         )
         if kind in (FlowKind.ASSIGN, FlowKind.ANNOTATED_ASSIGN):
+            value = parser.expression(a.value_expression, a.value_location, "assigned value")
+            if value is None:
+                continue
             edges.extend(
                 ValueFlowEdge(
                     source_expr=element_expr,
@@ -187,7 +226,7 @@ def extract_value_flow(
                     containing_function_fqn=a.containing_function_fqn,
                     provenance=prov,
                 )
-                for element_expr in _expression_component_sources(a.value_expression)
+                for element_expr in _expression_component_sources(value)
             )
             # Transform operands: ``y = x.lower()`` / ``y = f(x)`` derive ``y``
             # from ``x``.  Emitted as TRANSFORM_INPUT (provenance-carrying but
@@ -203,7 +242,7 @@ def extract_value_flow(
                     containing_function_fqn=a.containing_function_fqn,
                     provenance=prov,
                 )
-                for operand_expr in _derived_operand_sources(a.value_expression)
+                for operand_expr in _derived_operands(value)
             )
 
     # Chained assignment inter-target edges (rightmost → next left).
@@ -278,6 +317,12 @@ def extract_value_flow(
             for argument in call_edge.arguments
         )
         for argument in call_edge.arguments:
+            argument_value = parser.expression(
+                argument.expression, argument.location, "call argument"
+            )
+            if argument_value is None:
+                continue
+            components = _expression_component_sources(argument_value)
             edges.extend(
                 ValueFlowEdge(
                     source_expr=element_expr,
@@ -288,7 +333,7 @@ def extract_value_flow(
                     containing_function_fqn=containing_function_fqn,
                     provenance=prov,
                 )
-                for element_expr in _expression_component_sources(argument.expression)
+                for element_expr in components
             )
             edges.extend(
                 ValueFlowEdge(
@@ -304,7 +349,7 @@ def extract_value_flow(
                     argument_position=argument.position,
                     argument_keyword=argument.keyword,
                 )
-                for element_expr in _expression_component_sources(argument.expression)
+                for element_expr in components
             )
 
     # 5. Return expression edges: expression values flow to the return
@@ -324,6 +369,7 @@ def extract_value_flow(
             kind=FlowKind.RETURN,
             containing_function_fqn=return_fact.containing_function_fqn,
             provenance=prov,
+            parser=parser,
         )
     )
 
@@ -373,6 +419,7 @@ def extract_value_flow(
             kind=FlowKind.YIELD,
             containing_function_fqn=yld.containing_function_fqn,
             provenance=prov,
+            parser=parser,
         )
     )
 
@@ -382,10 +429,10 @@ def extract_value_flow(
     #    by its derived operands, so a decision's test can be traced back to the
     #    request values it is computed from -- and a call whose result *is* the
     #    test has a caller-side node for L2's return stitching.
-    edges.extend(edge for test in branch_tests for edge in _branch_test_edges(test, prov))
+    edges.extend(edge for test in branch_tests for edge in _branch_test_edges(test, prov, parser))
 
-    # No errors expected in this pass — it's purely structural transformation.
-    return tuple(edges), ()
+    # The only errors are decompositions whose expression could not be parsed.
+    return tuple(edges), tuple(parser.errors)
 
 
 def _assignment_kind_to_flow(kind: object) -> FlowKind:
@@ -401,47 +448,184 @@ def _assignment_kind_to_flow(kind: object) -> FlowKind:
     return FlowKind.ASSIGN
 
 
-def _try_decompose_unpack(
-    target_csv: str,
-    value_csv: str,
-) -> list[tuple[str, str]] | None:
-    """Try to decompose matching-arity unpacking into per-element pairs.
+def _unpack_edges(
+    a: AssignmentFact, parser: _Parser, prov: ExtractionProvenance
+) -> list[ValueFlowEdge]:
+    """Edges of an unpacking assignment.
 
-    Returns a list of ``(value_element, target_element)`` pairs if both
-    sides are comma-separated with equal arity and no starred targets.
-    Returns ``None`` if decomposition is not structurally safe.
+    A matching-shape unpack decomposes into per-element edges; otherwise the
+    aggregate edge stands and every target leaf is a node fed by the value.
     """
-    if "*" in target_csv:
+    target_node = parser.expression(a.target, a.target_location, "unpacking target")
+    leaves = _unpack_target_leaves(target_node) if target_node is not None else []
+    # A subscript leaf (``d[k], x = ...``) is a slot selected by its key.
+    edges = [
+        edge
+        for leaf in leaves
+        if isinstance(leaf, cst.Subscript | cst.Attribute)
+        for edge in _selector_edges(leaf, _render_bare(leaf), a, prov)
+    ]
+    value_node = (
+        parser.expression(a.value_expression, a.value_location, "unpacked value")
+        if target_node is not None
+        else None
+    )
+    pairs = (
+        _decompose_unpack(target_node, value_node)
+        if target_node is not None and value_node is not None
+        else None
+    )
+    if pairs is not None:
+        edges.extend(
+            ValueFlowEdge(
+                source_expr=val_elem,
+                source_location=a.value_location,
+                target_expr=tgt_elem,
+                target_location=a.target_location,
+                kind=pair_kind,
+                containing_function_fqn=a.containing_function_fqn,
+                provenance=prov,
+            )
+            for val_elem, tgt_elem, pair_kind in pairs
+        )
+        return edges
+    # ``a, b = f()`` / ``a, = f()``: each target is an element of the
+    # value -- part of it, not all of it (TRANSFORM_INPUT), so the
+    # names are nodes too.
+    edges.extend(
+        ValueFlowEdge(
+            source_expr=a.value_expression,
+            source_location=a.value_location,
+            target_expr=_render_bare(leaf),
+            target_location=a.target_location,
+            kind=FlowKind.TRANSFORM_INPUT,
+            containing_function_fqn=a.containing_function_fqn,
+            provenance=prov,
+        )
+        for leaf in leaves
+    )
+    edges.append(
+        ValueFlowEdge(
+            source_expr=a.value_expression,
+            source_location=a.value_location,
+            target_expr=a.target,
+            target_location=a.target_location,
+            kind=FlowKind.UNPACK,
+            containing_function_fqn=a.containing_function_fqn,
+            provenance=prov,
+        )
+    )
+    return edges
+
+
+def _store_selector_edges(
+    a: AssignmentFact, parser: _Parser, prov: ExtractionProvenance
+) -> list[ValueFlowEdge]:
+    """``d[k] = v``: the key selects the slot written, so it flows into the target.
+
+    The slot's *value* is ``v`` (the assignment edge); the key's provenance
+    makes "which request value chose the object written" answerable on the
+    target node, symmetric with a subscript load.
+    """
+    if "[" not in a.target:
+        return []
+    target_node = parser.expression(a.target, a.target_location, "assignment target")
+    if not isinstance(target_node, cst.Subscript | cst.Attribute):
+        return []
+    return _selector_edges(target_node, a.target, a, prov)
+
+
+def _decompose_unpack(
+    target: cst.BaseExpression,
+    value: cst.BaseExpression,
+) -> list[tuple[str, str, FlowKind]] | None:
+    """Per-element ``(source, target, kind)`` triples for a matching-shape unpack.
+
+    ``a, b = x, y`` pairs ``x -> a`` and ``y -> b`` (UNPACK); nested sequences of
+    equal arity recurse (``(a, b), c = (x, y), z``).  A nested target whose
+    value element is not a literal sequence keeps the element edge and names
+    its leaves as parts of it (TRANSFORM_INPUT), like a top-level ``a, b = f()``.
+    Returns ``None`` -- the caller keeps the aggregate edge -- unless both
+    sides are literal sequences of equal arity with no starred element on
+    either side.  Shape comes from the parsed trees, never from splitting text
+    on commas (``a, b = f(x, y)`` is one call, not two elements).
+    """
+    if not isinstance(target, cst.Tuple | cst.List) or not isinstance(value, cst.Tuple | cst.List):
         return None
-    targets = [t.strip() for t in target_csv.split(",") if t.strip()]
-    values = [v.strip() for v in value_csv.split(",") if v.strip()]
-    if len(targets) < 2 or len(targets) != len(values):
+    if len(target.elements) != len(value.elements):
         return None
-    return list(zip(values, targets, strict=True))
+    if any(isinstance(e, cst.StarredElement) for e in (*target.elements, *value.elements)):
+        return None
+    triples: list[tuple[str, str, FlowKind]] = []
+    for target_element, value_element in zip(target.elements, value.elements, strict=True):
+        nested = _decompose_unpack(target_element.value, value_element.value)
+        if nested is not None:
+            triples.extend(nested)
+            continue
+        source = _render_bare(value_element.value)
+        triples.append((source, _render_bare(target_element.value), FlowKind.UNPACK))
+        if isinstance(target_element.value, cst.Tuple | cst.List):
+            triples.extend(
+                (source, _render_bare(leaf), FlowKind.TRANSFORM_INPUT)
+                for leaf in _unpack_target_leaves(target_element.value)
+            )
+    return triples
 
 
-def _unpack_target_elements(target_csv: str) -> tuple[str, ...]:
-    """The leaf targets of an unpacking target list (``a, (b, *c)`` -> a, b, c)."""
-    try:
-        statement = ast.parse(f"{target_csv} = None").body[0]
-    except SyntaxError:
-        return ()
-    if not isinstance(statement, ast.Assign):
-        return ()
-    leaves: list[str] = []
-    pending: list[ast.expr] = [statement.targets[0]]
-    while pending:
-        node = pending.pop(0)
-        if isinstance(node, ast.Tuple | ast.List):
-            pending[:0] = node.elts
-        elif isinstance(node, ast.Starred):
-            pending.insert(0, node.value)
-        else:
-            leaves.append(ast.unparse(node))
-    return tuple(leaves) if len(leaves) > 1 else ()
+def _unpack_target_leaves(
+    target: cst.BaseExpression | cst.BaseElement,
+) -> list[cst.BaseExpression]:
+    """The leaf targets of an unpacking target (``a, (b, *c)`` -> a, b, c; ``a,`` -> a)."""
+    if isinstance(target, cst.Tuple | cst.List):
+        return [leaf for element in target.elements for leaf in _unpack_target_leaves(element)]
+    if isinstance(target, cst.BaseElement):
+        return _unpack_target_leaves(target.value)
+    return [target]
 
 
-def _expression_component_sources(value_expression: str) -> tuple[str, ...]:
+def _render_bare(expression: cst.BaseExpression) -> str:
+    """*expression*'s source without its own enclosing parentheses.
+
+    A node that cannot exist unparenthesized (the empty tuple ``()``) keeps them.
+    """
+    if getattr(expression, "lpar", None):
+        with contextlib.suppress(cst.CSTValidationError):
+            expression = expression.with_changes(lpar=(), rpar=())
+    return _render_expression(expression)
+
+
+def _selector_edges(
+    slot: cst.Subscript | cst.Attribute,
+    slot_expr: str,
+    assignment: AssignmentFact,
+    provenance: ExtractionProvenance,
+) -> list[ValueFlowEdge]:
+    """TRANSFORM_INPUT edges into a stored slot from every key on its path.
+
+    ``d[a][b].c = v`` is selected by ``a`` and ``b``: the projection chain is
+    walked down to its root and each subscript's key operands are collected.
+    """
+    operands: list[str] = []
+    node: cst.BaseExpression = slot
+    while isinstance(node, cst.Subscript | cst.Attribute):
+        if isinstance(node, cst.Subscript):
+            _collect_subscript_key_operands(node, operands)
+        node = node.value
+    return [
+        ValueFlowEdge(
+            source_expr=operand,
+            source_location=assignment.target_location,
+            target_expr=slot_expr,
+            target_location=assignment.target_location,
+            kind=FlowKind.TRANSFORM_INPUT,
+            containing_function_fqn=assignment.containing_function_fqn,
+            provenance=provenance,
+        )
+        for operand in dict.fromkeys(operands)
+    ]
+
+
+def _expression_component_sources(expression: cst.BaseExpression) -> tuple[str, ...]:
     """Return meaningful source components nested inside compound expressions.
 
     Starred list/tuple/set elements are deliberately skipped because they
@@ -452,11 +636,6 @@ def _expression_component_sources(value_expression: str) -> tuple[str, ...]:
     their test and both arms so ``request.json if request.is_json else
     request.form`` preserves flow from both possible request containers.
     """
-    try:
-        expression = cst.parse_expression(value_expression)
-    except cst.ParserSyntaxError:
-        return ()
-
     elements: list[str] = []
     _collect_expression_sources(expression, elements)
     return tuple(elements)
@@ -502,87 +681,22 @@ def _append_container_source(
     elements.append(_render_expression(expression))
 
 
-def _transform_operand_sources(value_expression: str) -> tuple[str, ...]:
-    """Return value-reference operands feeding a call-transform expression.
-
-    For ``email.lower()`` returns ``("email",)``; for
-    ``normalize("NFKC", email)`` returns ``("email",)`` (string/number literals
-    are skipped); for ``a.b().c(d)`` returns ``("a", "d")``.  These operands
-    carry the *provenance* of the transform's result — ``y = x.lower()`` derives
-    ``y`` from ``x`` — without claiming whole-value preservation, which is why
-    callers emit them as :attr:`~flawed._index._types.FlowKind.TRANSFORM_INPUT`
-    edges rather than assignment edges.
-
-    Only call receivers and arguments are peeled; bare names, arithmetic, and
-    container literals are handled by their own structural passes.
-    """
-    try:
-        expression = cst.parse_expression(value_expression)
-    except cst.ParserSyntaxError:
-        return ()
-
-    operands: list[str] = []
-    _collect_transform_operands(expression, operands)
-    return tuple(dict.fromkeys(operands))
-
-
-def _collect_transform_operands(
-    expression: cst.BaseExpression,
-    operands: list[str],
-) -> None:
-    """Collect value-reference operands of a call expression.
-
-    Peels the receiver of a method call (``x`` in ``x.lower()``) and each
-    non-starred, non-literal argument, recursing through nested calls so chained
-    transforms (``a.b().c()``) resolve back to their originating value.
-    """
-    if not isinstance(expression, cst.Call):
-        return
-    func = expression.func
-    if isinstance(func, cst.Attribute):
-        _append_transform_operand(func.value, operands)
-    for argument in expression.args:
-        if argument.star:
-            continue
-        _append_transform_operand(argument.value, operands)
-
-
-def _append_transform_operand(
-    expression: cst.BaseExpression,
-    operands: list[str],
-) -> None:
-    if isinstance(expression, (cst.SimpleString, cst.ConcatenatedString, cst.FormattedString)):
-        return
-    if isinstance(expression, (cst.Integer, cst.Float, cst.Imaginary)):
-        return
-    if isinstance(expression, cst.Call):
-        # A nested transform: peel ITS operands rather than the call expression
-        # itself (which is not a stable value reference).
-        _collect_transform_operands(expression, operands)
-        return
-    if isinstance(expression, (cst.Name, cst.Attribute, cst.Subscript)):
-        operands.append(_render_expression(expression))
-
-
-def _derived_operand_sources(value_expression: str) -> tuple[str, ...]:
+def _derived_operands(expression: cst.BaseExpression) -> tuple[str, ...]:
     """Return the operands a computed value is *derived* from (provenance, not identity).
 
-    A superset of :func:`_transform_operand_sources`: besides call receivers and
-    arguments it peels the operands of comparisons (``token is not None``),
-    boolean and arithmetic operators (``a or b``, ``a + b``), negation
-    (``not a``), f-string interpolations, and the base of an attribute or
-    subscript projection (``row.user`` -> ``row``; ``header[7:]`` -> ``header``).
-    Every operand that is itself a value reference (name, attribute, subscript,
+    Besides call receivers and arguments it peels the operands of comparisons
+    (``token is not None``), boolean and arithmetic operators (``a or b``,
+    ``a + b``), negation (``not a``), f-string interpolations, the base of an
+    attribute projection (``row.user`` -> ``row``), and both the base and the
+    key of a subscript (``USERS[uid]`` -> ``USERS``, ``uid``; slice bounds
+    alike, ``token[:n]`` -> ``token``, ``n``) -- the key *selects* the result,
+    so "which request value chose this object" is answered by it.  Every
+    operand that is itself a value reference (name, attribute, subscript,
     call) is emitted *and* peeled recursively, so ``a.b.c`` reaches ``a.b`` and
     ``a``.  Literals contribute nothing.  Callers emit these as
     :attr:`~flawed._index._types.FlowKind.TRANSFORM_INPUT` edges: the value
     carries the operand's provenance but is not the operand unchanged.
     """
-    try:
-        expression = cst.parse_expression(value_expression)
-    except cst.ParserSyntaxError:
-        return ()
-
     operands: list[str] = []
     _collect_derived_operands(expression, operands)
     return tuple(dict.fromkeys(operands))
@@ -591,11 +705,7 @@ def _derived_operand_sources(value_expression: str) -> tuple[str, ...]:
 def _collect_derived_operands(expression: cst.BaseExpression, operands: list[str]) -> None:
     """Collect the derived operands of *expression* (not *expression* itself)."""
     if isinstance(expression, cst.Call):
-        if isinstance(expression.func, cst.Attribute):
-            _append_derived_operand(expression.func.value, operands)
-        for argument in expression.args:
-            if not argument.star:
-                _append_derived_operand(argument.value, operands)
+        _collect_call_operands(expression, operands)
     elif isinstance(expression, cst.Comparison):
         _append_derived_operand(expression.left, operands)
         for target in expression.comparisons:
@@ -605,12 +715,36 @@ def _collect_derived_operands(expression: cst.BaseExpression, operands: list[str
         _append_derived_operand(expression.right, operands)
     elif isinstance(expression, cst.UnaryOperation):
         _append_derived_operand(expression.expression, operands)
-    elif isinstance(expression, (cst.Attribute, cst.Subscript)):
+    elif isinstance(expression, (cst.Attribute, cst.NamedExpr)):
         _append_derived_operand(expression.value, operands)
+    elif isinstance(expression, cst.Subscript):
+        _append_derived_operand(expression.value, operands)
+        _collect_subscript_key_operands(expression, operands)
     elif isinstance(expression, cst.FormattedString):
         for part in expression.parts:
             if isinstance(part, cst.FormattedStringExpression):
                 _append_derived_operand(part.expression, operands)
+
+
+def _collect_call_operands(call: cst.Call, operands: list[str]) -> None:
+    """A call's receiver (``x`` in ``x.lower()``) and non-starred arguments."""
+    if isinstance(call.func, cst.Attribute):
+        _append_derived_operand(call.func.value, operands)
+    for argument in call.args:
+        if not argument.star:
+            _append_derived_operand(argument.value, operands)
+
+
+def _collect_subscript_key_operands(subscript: cst.Subscript, operands: list[str]) -> None:
+    """The derived operands of a subscript's key: index values and slice bounds."""
+    for element in subscript.slice:
+        index = element.slice
+        if isinstance(index, cst.Index):
+            _append_derived_operand(index.value, operands)
+        elif isinstance(index, cst.Slice):
+            for bound in (index.lower, index.upper, index.step):
+                if bound is not None:
+                    _append_derived_operand(bound, operands)
 
 
 _LITERAL_NAMES = frozenset({"None", "True", "False"})
@@ -631,6 +765,7 @@ def _append_derived_operand(expression: cst.BaseExpression, operands: list[str])
             cst.BinaryOperation,
             cst.UnaryOperation,
             cst.FormattedString,
+            cst.NamedExpr,
         ),
     ):
         _collect_derived_operands(expression, operands)
@@ -645,22 +780,27 @@ def _value_edges(
     kind: FlowKind,
     containing_function_fqn: str | None,
     provenance: ExtractionProvenance,
+    parser: _Parser,
 ) -> list[ValueFlowEdge]:
     """The whole-value edge of a returned/yielded value plus its decomposition."""
     if expression is None or expression_location is None:
         return []
+    whole = ValueFlowEdge(
+        source_expr=expression,
+        source_location=expression_location,
+        target_expr=target_expr,
+        target_location=target_location,
+        kind=kind,
+        containing_function_fqn=containing_function_fqn,
+        provenance=provenance,
+    )
+    parsed = parser.expression(expression, expression_location, f"{target_expr} value")
+    if parsed is None:
+        return [whole]
     return [
-        ValueFlowEdge(
-            source_expr=expression,
-            source_location=expression_location,
-            target_expr=target_expr,
-            target_location=target_location,
-            kind=kind,
-            containing_function_fqn=containing_function_fqn,
-            provenance=provenance,
-        ),
+        whole,
         *_decomposed_value_edges(
-            expression,
+            parsed,
             source_location=expression_location,
             target_expr=target_expr,
             target_location=target_location,
@@ -672,7 +812,7 @@ def _value_edges(
 
 
 def _decomposed_value_edges(
-    value_expression: str,
+    value: cst.BaseExpression,
     *,
     source_location: SourceSpan,
     target_expr: str,
@@ -692,7 +832,7 @@ def _decomposed_value_edges(
             containing_function_fqn=containing_function_fqn,
             provenance=provenance,
         )
-        for element_expr in _expression_component_sources(value_expression)
+        for element_expr in _expression_component_sources(value)
     ]
     edges.extend(
         ValueFlowEdge(
@@ -704,24 +844,33 @@ def _decomposed_value_edges(
             containing_function_fqn=containing_function_fqn,
             provenance=provenance,
         )
-        for operand_expr in _derived_operand_sources(value_expression)
+        for operand_expr in _derived_operands(value)
     )
     return edges
 
 
-def _branch_test_edges(test: BranchTest, provenance: ExtractionProvenance) -> list[ValueFlowEdge]:
+def _branch_test_edges(
+    test: BranchTest, provenance: ExtractionProvenance, parser: _Parser
+) -> list[ValueFlowEdge]:
     """Edges feeding each operand node of a branch test (see step 9).
 
     An operand node is spelled exactly as Layer 2 spells a condition operand
     (``ast.unparse`` of the operand), so a condition's ``left``/``right``
     handle *is* this node.  Each operand is fed by its derived operands, and a
-    value-producing operand also flows into the test (target ``"if"``), which
-    gives a call whose result is the whole test (``if helper():``) a
-    caller-side node that L2 return stitching can target.
+    value-producing operand also flows into the test, which gives a call whose
+    result is the whole test (``if helper():``) a caller-side node that L2
+    return stitching can target.
+
+    The test node is spelled ``"if"`` for every kind of CFG test (``while``,
+    a ``for`` iterable and ``match``/``case`` included), not only ``if``: it
+    names "the branch decision of this function", and as a Python keyword it
+    can never collide with a value node -- the same convention as the
+    ``"return"``/``"yield"`` nodes.  Layer 2 lists all three as per-function
+    synthetic nodes (``_SYNTHETIC_NODES`` in ``_semantic/_flow_tracer.py``),
+    so renaming it means changing both sides together.
     """
-    try:
-        expression = cst.parse_expression(test.expression)
-    except cst.ParserSyntaxError:
+    expression = parser.expression(test.expression, test.location, "branch test")
+    if expression is None:
         return []
 
     edges: list[ValueFlowEdge] = []
@@ -729,6 +878,7 @@ def _branch_test_edges(test: BranchTest, provenance: ExtractionProvenance) -> li
         rendered = _render_expression(operand)
         spelled = _python_spelling(rendered)
         if spelled is None:
+            parser.report(rendered, test.location, "branch-test operand")
             continue
         edges.extend(
             ValueFlowEdge(
@@ -740,7 +890,7 @@ def _branch_test_edges(test: BranchTest, provenance: ExtractionProvenance) -> li
                 containing_function_fqn=test.containing_function_fqn,
                 provenance=provenance,
             )
-            for source_expr in _derived_operand_sources(rendered)
+            for source_expr in _derived_operands(operand)
         )
         if isinstance(operand, cst.Call):
             edges.append(
@@ -758,7 +908,15 @@ def _branch_test_edges(test: BranchTest, provenance: ExtractionProvenance) -> li
 
 
 def _branch_test_operands(expression: cst.BaseExpression) -> list[cst.BaseExpression]:
-    """The value operands of a branch test, mirroring L2's condition classifier."""
+    """The value operands of a branch test.
+
+    Splits ``and``/``or`` and ``not``, takes every side of a comparison, looks
+    through a walrus to its value (``if user := load(token):``), and keeps a
+    bare value reference or call.  This selection is this pass's own; only the
+    operand *spelling* is shared with L2 (see :func:`_python_spelling`).
+    """
+    if isinstance(expression, cst.NamedExpr):
+        expression = expression.value
     if isinstance(expression, cst.BooleanOperation):
         return [
             *_branch_test_operands(expression.left),

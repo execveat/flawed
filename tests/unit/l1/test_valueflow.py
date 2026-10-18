@@ -25,7 +25,7 @@ from flawed._index._types import (
     SourceSpan,
     YieldFact,
 )
-from flawed._index._valueflow import extract_value_flow
+from flawed._index._valueflow import BranchTest, extract_value_flow
 
 _PROV = ExtractionProvenance(producer="test", producer_version="0.0.0", artifact="test")
 
@@ -1083,3 +1083,221 @@ def test_branch_tests_from_cfgs_collects_condition_blocks() -> None:
     assert [(t.expression, t.location.line, t.containing_function_fqn) for t in tests] == [
         ("helper()", 4, "mod.hook")
     ]
+
+
+def _unpacking(target: str, value: str, line: int = 10) -> AssignmentFact:
+    return AssignmentFact(
+        target=target,
+        target_location=_span(line),
+        value_expression=value,
+        value_location=_span(line),
+        kind=AssignmentKind.UNPACKING,
+        containing_function_fqn="mod.fn",
+    )
+
+
+def _branch_test(expression: str, line: int = 9) -> BranchTest:
+    return BranchTest(
+        expression=expression, location=_span(line), containing_function_fqn="mod.fn"
+    )
+
+
+def _transform_sources(edges: tuple[object, ...], target: str) -> set[str]:
+    return {
+        e.source_expr  # type: ignore[attr-defined]
+        for e in edges
+        if e.kind == FlowKind.TRANSFORM_INPUT and e.target_expr == target  # type: ignore[attr-defined]
+    }
+
+
+class TestSubscriptKeyOperands:
+    """The key of ``x[k]`` selects the result, so its provenance flows into it.
+
+    "Which request value selected this object" (``USERS[request.args['id']]``)
+    is answered by the key, not the container, so the key is a derived operand
+    (TRANSFORM_INPUT: provenance, not the whole value) next to the base.
+    """
+
+    def test_loaded_key_derives_the_result(self) -> None:
+        edges, errors = extract_value_flow(
+            assignments=(_assignment("row", "USERS[request.args['id']]", 3, 3),),
+            aliases=(),
+            functions=(),
+        )
+        assert _transform_sources(edges, "row") == {
+            "USERS",
+            "request.args['id']",
+            "request.args",
+            "request",
+        }
+        assert errors == ()
+
+    def test_name_key_and_tuple_key(self) -> None:
+        edges, _ = extract_value_flow(
+            assignments=(
+                _assignment("row", "USERS[uid]", 3, 3),
+                _assignment("c", "grid[i, j]", 4, 4),
+            ),
+            aliases=(),
+            functions=(),
+        )
+        assert _transform_sources(edges, "row") == {"USERS", "uid"}
+        assert _transform_sources(edges, "c") == {"grid", "i", "j"}
+
+    def test_slice_bounds_derive_the_result_and_literals_do_not(self) -> None:
+        edges, _ = extract_value_flow(
+            assignments=(_assignment("part", "token[start:end:step]", 3, 3),),
+            aliases=(),
+            functions=(),
+            returns=(_return_fact("header[7:]", 5),),
+        )
+        assert _transform_sources(edges, "part") == {"token", "start", "end", "step"}
+        assert _transform_sources(edges, "return") == {"header"}
+
+    def test_branch_test_subscript_operand_is_fed_by_its_key(self) -> None:
+        edges, _ = extract_value_flow(
+            assignments=(), aliases=(), functions=(), branch_tests=(_branch_test("d[k] == v"),)
+        )
+        assert {(e.source_expr, e.target_expr) for e in edges} == {("d", "d[k]"), ("k", "d[k]")}
+
+    def test_stored_slot_is_selected_by_its_key(self) -> None:
+        # ``USERS[request.args['id']] = data``: the key selects which object is
+        # written; the slot's value is ``data`` (ASSIGN), not the container.
+        edges, _ = extract_value_flow(
+            assignments=(_assignment("USERS[request.args['id']]", "data", 3, 3),),
+            aliases=(),
+            functions=(),
+        )
+        slot = "USERS[request.args['id']]"
+        assert ("data", slot, FlowKind.ASSIGN) in {
+            (e.source_expr, e.target_expr, e.kind) for e in edges
+        }
+        assert _transform_sources(edges, slot) == {
+            "request.args['id']",
+            "request.args",
+            "request",
+        }
+
+
+class TestNestedStoreSelectors:
+    """Every key on the path to a stored slot selects it, not only the outermost."""
+
+    def test_nested_subscript_and_attribute_stores_carry_every_key(self) -> None:
+        edges, _ = extract_value_flow(
+            assignments=(
+                _assignment("d[request.x][j]", "v", 3, 3),
+                _assignment("d[k].attr", "v", 4, 4),
+                _assignment("obj.attr", "v", 5, 5),
+            ),
+            aliases=(),
+            functions=(),
+        )
+        assert _transform_sources(edges, "d[request.x][j]") == {"request.x", "request", "j"}
+        assert _transform_sources(edges, "d[k].attr") == {"k"}
+        assert _transform_sources(edges, "obj.attr") == set()
+
+    def test_unpacked_subscript_leaf_carries_its_keys(self) -> None:
+        edges, _ = extract_value_flow(
+            assignments=(_unpacking("d[a][b].c, x", "f()"),), aliases=(), functions=()
+        )
+        assert _transform_sources(edges, "d[a][b].c") == {"a", "b", "f()"}
+
+
+class TestUnpackTargetElements:
+    """Every leaf of an unpacking target is a node, whatever the arity."""
+
+    def test_single_target_unpack_names_its_element(self) -> None:
+        edges, errors = extract_value_flow(
+            assignments=(_unpacking("a,", "f()"),), aliases=(), functions=()
+        )
+        assert _transform_sources(edges, "a") == {"f()"}
+        assert errors == ()
+
+    def test_single_starred_and_nested_single_targets(self) -> None:
+        edges, _ = extract_value_flow(
+            assignments=(_unpacking("*rest,", "f()", 1), _unpacking("(a,),", "g()", 2)),
+            aliases=(),
+            functions=(),
+        )
+        assert _transform_sources(edges, "rest") == {"f()"}
+        assert _transform_sources(edges, "a") == {"g()"}
+        edges, _ = extract_value_flow(
+            assignments=(_unpacking("[a]", "g()", 2), _unpacking("((b,),)", "h()", 3)),
+            aliases=(),
+            functions=(),
+        )
+        assert _transform_sources(edges, "a") == {"g()"}
+        assert _transform_sources(edges, "b") == {"h()"}
+
+    def test_commas_inside_a_call_are_not_tuple_elements(self) -> None:
+        # ``a, b = f(x, y)`` must not pair ``f(x`` with ``a`` and ``y)`` with ``b``.
+        edges, _ = extract_value_flow(
+            assignments=(_unpacking("a, b", "f(x, y)"),), aliases=(), functions=()
+        )
+        sources = {e.source_expr for e in edges}
+        assert sources == {"f(x, y)"}
+        assert _transform_sources(edges, "a") == {"f(x, y)"}
+        assert _transform_sources(edges, "b") == {"f(x, y)"}
+
+    def test_elements_that_need_their_parentheses_keep_them(self) -> None:
+        edges, errors = extract_value_flow(
+            assignments=(_unpacking("a, b, c", "(), (x for x in y), (z)"),),
+            aliases=(),
+            functions=(),
+        )
+        pairs = {(e.source_expr, e.target_expr) for e in edges if e.kind == FlowKind.UNPACK}
+        assert pairs == {("()", "a"), ("x for x in y", "b"), ("z", "c")}
+        assert errors == ()
+
+    def test_nested_tuple_pairs_decompose_per_element(self) -> None:
+        edges, _ = extract_value_flow(
+            assignments=(_unpacking("(a, b), c", "(x, y), z"),), aliases=(), functions=()
+        )
+        pairs = {(e.source_expr, e.target_expr) for e in edges if e.kind == FlowKind.UNPACK}
+        assert pairs == {("x", "a"), ("y", "b"), ("z", "c")}
+
+
+class TestUnparsableExpressionsAreReported:
+    """A fact whose expression cannot be parsed is a VALUE_FLOW error, never a quiet drop."""
+
+    def test_unparsable_assigned_value_records_a_value_flow_error(self) -> None:
+        from flawed._index._types import ErrorKind
+
+        edges, errors = extract_value_flow(
+            assignments=(_assignment("x", "f(", 3, 3),), aliases=(), functions=()
+        )
+        # The whole-value edge still stands; only the decomposition is missing.
+        assert ("f(", "x") in {(e.source_expr, e.target_expr) for e in edges}
+        assert len(errors) == 1
+        error = errors[0]
+        assert error.error_kind is ErrorKind.VALUE_FLOW
+        assert error.pass_name == "value_flow"
+        assert error.is_fatal is False
+        assert error.file == "test.py"
+        assert error.location == _span(3)
+        assert "f(" in error.message
+
+    def test_unparsable_return_branch_test_and_unpack_target_are_reported(self) -> None:
+        _, errors = extract_value_flow(
+            assignments=(_unpacking("a, (b", "f()", 4),),
+            aliases=(),
+            functions=(),
+            returns=(_return_fact("g(", 5),),
+            branch_tests=(_branch_test("str() as s", 6),),
+        )
+        assert sorted(e.location.line for e in errors if e.location is not None) == [4, 5, 6]
+
+    def test_contextually_valid_unparenthesized_forms_are_not_errors(self) -> None:
+        # Python allows these without parentheses where they occur (a lone
+        # generator argument, ``x = yield y``, ``if m := f():``); they are
+        # expressions, not parse failures.
+        edges, errors = extract_value_flow(
+            assignments=(_assignment("sent", "yield token", 3, 3),),
+            aliases=(),
+            functions=(),
+            call_edges=(),
+            branch_tests=(_branch_test("user := load_user(token)", 4),),
+            returns=(_return_fact("x for x in items", 5),),
+        )
+        assert errors == ()
+        assert ("token", "load_user(token)") in {(e.source_expr, e.target_expr) for e in edges}

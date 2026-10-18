@@ -87,7 +87,7 @@ if TYPE_CHECKING:
         tuple[tuple[CFGBlock, ...], tuple[CFGEdge, ...], tuple[TryExceptRegion, ...]],
     ]
 
-_PIPELINE_VERSION = "0.6.2"  # AST-only L1; derived operands, branch tests, receivers, unpacking
+_PIPELINE_VERSION = "0.6.3"  # AST-only L1; subscript keys, unpack leaves, value-flow parse errors
 
 #: Explicit L1 index schema version, DECOUPLED from the package version
 #: (FLAW-344).  The cache-validity gate keys on this constant plus the
@@ -106,7 +106,7 @@ _PIPELINE_VERSION = "0.6.2"  # AST-only L1; derived operands, branch tests, rece
 #: change is accompanied by a fingerprint move or an explicit schema decision,
 #: preserving the FLAW-198/207 anti-silent-FN guarantee that the byte-hash used
 #: to provide.
-L1_SCHEMA_VERSION = "6"
+L1_SCHEMA_VERSION = "7"
 _WRITTEN_NORMALIZED_ARTIFACTS = (
     ("functions.jsonl", "Function and method definitions."),
     ("classes.jsonl", "Class definitions with currently available structural fields."),
