@@ -153,6 +153,7 @@ class _MatchingCache:
     """Lazy, per-CodeIndex cache for derived lookup structures."""
 
     __slots__ = (
+        "_attributes_by_function",
         "_call_edges_by_caller",
         "_class_by_fqn",
         "_file_by_module_fqn",
@@ -174,6 +175,7 @@ class _MatchingCache:
         self._module_level_vf_by_file: dict[str, list[ValueFlowEdge]] | None = None
         self._file_by_module_fqn: dict[str, str] | None = None
         self._call_edges_by_caller: dict[str, list[CallEdge]] | None = None
+        self._attributes_by_function: dict[str | None, list[AttributeAccess]] | None = None
         self._symbol_refs_by_file_line: dict[tuple[str, int], tuple[SymbolRef, ...]] | None = None
         self._class_by_fqn: dict[str, ClassRecord] | None = None
 
@@ -255,6 +257,16 @@ class _MatchingCache:
         return self._call_edges_by_caller
 
     @property
+    def attributes_by_function(self) -> dict[str | None, list[AttributeAccess]]:
+        """Attribute/subscript accesses grouped by containing function FQN."""
+        if self._attributes_by_function is None:
+            grouped: dict[str | None, list[AttributeAccess]] = {}
+            for access in self._idx.attributes:
+                grouped.setdefault(access.containing_function_fqn, []).append(access)
+            self._attributes_by_function = grouped
+        return self._attributes_by_function
+
+    @property
     def symbol_refs_by_file_line(self) -> dict[tuple[str, int], tuple[SymbolRef, ...]]:
         """Symbol references grouped by source file and line."""
         if self._symbol_refs_by_file_line is None:
@@ -313,6 +325,11 @@ def _module_level_vf_for_file(idx: CodeIndex, file: str) -> list[ValueFlowEdge]:
 def _module_level_vf_for_file_all(idx: CodeIndex) -> dict[str, list[ValueFlowEdge]]:
     """Return all module-level value-flow edges grouped by file."""
     return _get_cache(idx).module_level_vf_by_file
+
+
+def _attributes_for_function(idx: CodeIndex, fn_fqn: str | None) -> list[AttributeAccess]:
+    """Return attribute/subscript accesses inside *fn_fqn* via the per-CodeIndex cache."""
+    return _get_cache(idx).attributes_by_function.get(fn_fqn, [])
 
 
 def _call_edges_for_caller(idx: CodeIndex, caller_fqn: str) -> list[CallEdge]:

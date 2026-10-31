@@ -224,27 +224,82 @@ def _convert_attribute_match(
         # ``Authorization`` header): its own key, never one re-derived from a
         # following ``.get("username")`` or subscript (FLAW-435).
         return _attribute_read(match, descriptor, function, fact, container_expr)
-    containers = _container_expressions(fact, container_expr, idx)
-    sibling = _find_precise_container_access(fact, containers, idx)
-    if sibling is not None:
-        sibling_fact, sibling_container_expr = sibling
+    return _anchored_container_read(
+        match, descriptor, function, fact, container_expr, idx, functions_by_fqn
+    )
+
+
+def _anchored_container_read(
+    match: ProviderMatch,
+    descriptor: InputAttributePattern,
+    function: Function,
+    fact: AttributeAccess,
+    container_expr: str,
+    idx: CodeIndex,
+    functions_by_fqn: Mapping[str, Function],
+) -> InputConversionResult:
+    """The read(s) one request-container access performs.
+
+    Every lookup is anchored to *this* access's own span: the keyed
+    read is the subscript/``.get`` whose receiver is this very expression, or
+    every keyed use of a local alias bound from it; otherwise a whole-container
+    read.  Matching any later access of the same container text instead
+    re-homed earlier reads onto it and silently dropped their keys.
+    """
+    own = _ContainerExpression(container_expr, fact.location)
+    subscripts = _keyed_subscripts(fact, own, idx, anchored=True)
+    if subscripts:
         return _convert_subscript_access(
-            match,
-            descriptor,
-            function,
-            sibling_fact,
-            sibling_container_expr,
-            idx,
-            functions_by_fqn,
+            match, descriptor, function, subscripts[0], container_expr, idx, functions_by_fqn
         )
-
-    call = _find_container_method_call(fact, containers, idx)
-    if call is not None:
+    calls = _keyed_method_calls(fact, own, idx, anchored=True)
+    if calls:
         return _convert_container_method_call(
-            match, descriptor, function, call, idx, functions_by_fqn
+            match, descriptor, function, calls[0], idx, functions_by_fqn
         )
 
-    return _attribute_read(match, descriptor, function, fact, container_expr)
+    aliases = _local_container_aliases(fact, container_expr, idx)
+    alias_results = [
+        result
+        for alias in aliases
+        for result in (
+            *(
+                _convert_subscript_access(
+                    match, descriptor, function, use, alias.expression, idx, functions_by_fqn
+                )
+                for use in _keyed_subscripts(fact, alias, idx, anchored=False)
+            ),
+            *(
+                _convert_container_method_call(
+                    match, descriptor, function, use, idx, functions_by_fqn
+                )
+                for use in _keyed_method_calls(fact, alias, idx, anchored=False)
+            ),
+        )
+    ]
+    if alias_results:
+        if any(_alias_used_whole(fact, alias, idx) for alias in aliases):
+            # ``form.to_dict()`` / ``helper(form)`` beside ``form["k"]``: the
+            # whole container is read too, not only the keyed fields.
+            alias_results.append(
+                _attribute_read(match, descriptor, function, fact, container_expr)
+            )
+        return InputConversionResult(
+            reads=tuple(read for result in alias_results for read in result.reads),
+            gaps=tuple(gap for result in alias_results for gap in result.gaps),
+        )
+
+    whole = _attribute_read(match, descriptor, function, fact, container_expr)
+    unanchored = _unanchored_keyed_method(fact, container_expr, idx)
+    if unanchored is None:
+        return whole
+    # The parent is ``<container>.get``/``.getlist`` but L1 has no call fact at
+    # this span (e.g. a second same-callee call on one line), so the key cannot
+    # be recovered: keep the wildcard read and say so.
+    return InputConversionResult(
+        reads=whole.reads,
+        gaps=(*whole.gaps, _unanchored_keyed_method_gap(match, function, unanchored)),
+    )
 
 
 def _attribute_read(
@@ -956,73 +1011,201 @@ def _parse_default_first_arg(default: str | None) -> str | None:
     return _literal_string(ast.unparse(node.args[0]))
 
 
-def _find_precise_container_access(
-    fact: AttributeAccess,
-    containers: tuple[_ContainerExpression, ...],
-    idx: CodeIndex,
-) -> tuple[AttributeAccess, str] | None:
-    for candidate in idx.attributes:
-        for container in containers:
-            if (
-                candidate.containing_function_fqn == fact.containing_function_fqn
-                and candidate.location.file == fact.location.file
-                and _span_starts_not_after(container.available_from, candidate.location)
-                and candidate.target_expr == container.expression
-                and candidate.access_kind is AccessKind.SUBSCRIPT
-                and not candidate.is_write
-            ):
-                return candidate, container.expression
-    return None
+_KEYED_METHODS = frozenset({"get", "getlist"})
+
+#: Value-flow kinds that bind a local alias of a container (``form = request.form``).
+_ALIAS_BINDINGS = frozenset({FlowKind.ASSIGN, FlowKind.ALIAS, FlowKind.ANNOTATED_ASSIGN})
 
 
-def _find_container_method_call(
+def _squash(expression: str) -> str:
+    """*expression* without whitespace, so a receiver split across lines still compares."""
+    return "".join(expression.split())
+
+
+def _starts_at(span: SourceSpan, anchor: SourceSpan) -> bool:
+    """True when *span* begins exactly where *anchor* begins."""
+    return (span.file, span.line, span.column) == (anchor.file, anchor.line, anchor.column)
+
+
+def _is_after(container: _ContainerExpression, span: SourceSpan) -> bool:
+    return span.file == container.available_from.file and _span_starts_not_after(
+        container.available_from, span
+    )
+
+
+def _keyed_subscripts(
     fact: AttributeAccess,
-    containers: tuple[_ContainerExpression, ...],
+    container: _ContainerExpression,
     idx: CodeIndex,
-) -> CallEdge | None:
+    *,
+    anchored: bool,
+) -> list[AttributeAccess]:
+    """Subscript reads of *container* in the fact's function, in source order.
+
+    ``anchored``: only the subscript applied to the access at the container's
+    own span (``request.form["k"]`` starts where ``request.form`` starts).
+    Otherwise every subscript of the alias name after its binding.
+    """
+    from flawed._semantic._matching import _attributes_for_function
+
+    hits = [
+        candidate
+        for candidate in _attributes_for_function(idx, fact.containing_function_fqn)
+        if candidate.access_kind is AccessKind.SUBSCRIPT
+        and not candidate.is_write
+        and _squash(candidate.target_expr) == _squash(container.expression)
+        and (
+            _starts_at(candidate.location, container.available_from)
+            if anchored
+            else _is_after(container, candidate.location)
+        )
+    ]
+    return sorted(hits, key=lambda hit: (hit.location.line, hit.location.column))
+
+
+def _keyed_method_calls(
+    fact: AttributeAccess,
+    container: _ContainerExpression,
+    idx: CodeIndex,
+    *,
+    anchored: bool,
+) -> list[CallEdge]:
+    """``.get``/``.getlist`` calls whose receiver is exactly *container*.
+
+    The receiver must equal the container, so ``x.get("a", {}).get("b")``
+    is not mistaken for a read keyed ``b`` on ``x``.
+    """
     from flawed._semantic._matching import _call_edges_for_caller
 
     if fact.containing_function_fqn is None:
+        return []
+    hits = [
+        edge
+        for edge in _call_edges_for_caller(idx, fact.containing_function_fqn)
+        if _squash(_keyed_method_receiver(edge) or "") == _squash(container.expression)
+        and (
+            _starts_at(edge.location, container.available_from)
+            if anchored
+            else _is_after(container, edge.location)
+        )
+    ]
+    return sorted(hits, key=lambda hit: (hit.location.line, hit.location.column))
+
+
+def _keyed_method_receiver(edge: CallEdge) -> str | None:
+    """The receiver text of a ``<receiver>.get(...)``/``.getlist(...)`` call."""
+    expression = edge.call_expression or edge.callee_fqn
+    if expression is None:
         return None
-    for edge in _call_edges_for_caller(idx, fact.containing_function_fqn):
-        for container in containers:
-            method_prefix = f"{container.expression}."
-            if (
-                edge.location.file == fact.location.file
-                and _span_starts_not_after(container.available_from, edge.location)
-                and edge.call_expression is not None
-                and edge.call_expression.startswith(method_prefix)
-                and _called_method_name(edge) in {"get", "getlist"}
-            ):
-                return edge
-    return None
+    target = _call_target_expression(expression) or expression
+    receiver, _, method = target.rpartition(".")
+    return receiver if receiver and method in _KEYED_METHODS else None
 
 
-def _container_expressions(
+def _local_container_aliases(
     fact: AttributeAccess,
     container_expr: str,
     idx: CodeIndex,
 ) -> tuple[_ContainerExpression, ...]:
-    containers = [_ContainerExpression(container_expr, fact.location)]
+    """Local names bound directly from this access (``form = request.form``)."""
     if fact.containing_function_fqn is None:
-        return tuple(containers)
+        return ()
 
     from flawed._semantic._matching import _value_flow_for_function
 
-    seen = {container_expr}
+    aliases: dict[str, _ContainerExpression] = {}
     for edge in _value_flow_for_function(idx, fact.containing_function_fqn):
         if (
-            edge.kind not in {FlowKind.ASSIGN, FlowKind.ALIAS}
+            edge.kind not in _ALIAS_BINDINGS
             or edge.source_expr != container_expr
-            or not _span_starts_not_after(fact.location, edge.source_location)
+            or not _starts_at(edge.source_location, fact.location)
         ):
             continue
         alias_name = _simple_name(edge.target_expr)
-        if alias_name is None or alias_name in seen:
+        if alias_name is None or alias_name == container_expr or alias_name in aliases:
             continue
-        seen.add(alias_name)
-        containers.append(_ContainerExpression(alias_name, edge.target_location))
-    return tuple(containers)
+        aliases[alias_name] = _ContainerExpression(alias_name, edge.target_location)
+    return tuple(aliases.values())
+
+
+#: Value-flow kinds through which the bare alias (the whole container) flows on.
+_WHOLE_VALUE_FLOWS = frozenset(
+    {
+        FlowKind.ASSIGN,
+        FlowKind.ALIAS,
+        FlowKind.ANNOTATED_ASSIGN,
+        FlowKind.AUGMENTED_ASSIGN,
+        FlowKind.CHAIN,
+        FlowKind.ARGUMENT,
+        FlowKind.RETURN,
+        FlowKind.YIELD,
+        FlowKind.UNPACK,
+        FlowKind.ATTRIBUTE_WRITE,
+        FlowKind.COMPREHENSION_BINDING,
+    }
+)
+
+
+def _alias_used_whole(fact: AttributeAccess, alias: _ContainerExpression, idx: CodeIndex) -> bool:
+    """True when the alias itself (not one keyed field of it) is used.
+
+    Either a non-keyed attribute of it (``form.to_dict()``, ``form.items()``)
+    or the bare name flowing on (``helper(form)``, ``other = form``,
+    ``return form``).
+    """
+    from flawed._semantic._matching import _attributes_for_function, _value_flow_for_function
+
+    if any(
+        candidate.access_kind is AccessKind.ATTR
+        and candidate.target_expr == alias.expression
+        and candidate.attr_name not in _KEYED_METHODS
+        and _is_after(alias, candidate.location)
+        for candidate in _attributes_for_function(idx, fact.containing_function_fqn)
+    ):
+        return True
+    return any(
+        edge.kind in _WHOLE_VALUE_FLOWS
+        and edge.source_expr == alias.expression
+        and _is_after(alias, edge.source_location)
+        for edge in _value_flow_for_function(idx, fact.containing_function_fqn)
+    )
+
+
+def _unanchored_keyed_method(
+    fact: AttributeAccess,
+    container_expr: str,
+    idx: CodeIndex,
+) -> AttributeAccess | None:
+    """The ``<container>.get`` attribute at this span, when it has no call fact."""
+    from flawed._semantic._matching import _attributes_for_function
+
+    for candidate in _attributes_for_function(idx, fact.containing_function_fqn):
+        if (
+            candidate.access_kind is AccessKind.ATTR
+            and candidate.target_expr == container_expr
+            and candidate.attr_name in _KEYED_METHODS
+            and _starts_at(candidate.location, fact.location)
+        ):
+            return candidate
+    return None
+
+
+def _unanchored_keyed_method_gap(
+    match: ProviderMatch, function: Function, method: AttributeAccess
+) -> AnalysisGap:
+    where = f"{method.location.file}:{method.location.line}:{method.location.column}"
+    return AnalysisGap(
+        kind=GapKind.CALL_GRAPH_INCOMPLETE,
+        message=(
+            f"No call fact for keyed input access {method.target_expr}.{method.attr_name}(...)"
+            f" at {where}; modelled as a whole-container read with an unknown key"
+        ),
+        affected_file=method.location.file,
+        affected_function=function.fqn,
+        source_error="input_conversion: keyed input access without a call fact",
+        origin_phase="input_conversion",
+        origin_provider=match.provider_id,
+    )
 
 
 def _called_method_name(edge: CallEdge) -> str | None:
