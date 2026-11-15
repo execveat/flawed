@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 
     from flawed.calls import FnSelector
     from flawed.class_ import Class  # noqa: F401
+    from flawed.core import AnalysisGap
     from flawed.effects import EffectSelector
     from flawed.flow import ValueHandle
     from flawed.inputs import InputSource
@@ -491,10 +492,40 @@ class CallSiteCollection(LocatedCollection[CallSite], Protocol):
 
 
 class TaintSinkCollection(LocatedCollection[TaintSink], Protocol):
-    """Collection of flow-reached taint sink observations."""
+    """Collection of flow-reached taint sink observations.
+
+    Holds only the declared sinks an input read is proven to reach.  A declared
+    sink the flow engine could not decide is left out and its trace gaps are in
+    :attr:`gaps`, so an empty collection with gaps means "could not tell".
+    """
 
     def of_kind(self, kind: str) -> Self:
         """Filter to sinks with the given taxonomy value."""
+        locals()
+        raise RuntimeError("Rule API surface requires Semantic Layer context")
+
+    @property
+    def gaps(self) -> tuple[AnalysisGap, ...]:
+        """Gaps that left a declared sink in this collection undecided.
+
+        Non-empty when some declared sink was neither reached nor proven
+        unreached: every read's trace to it either found no path or stopped at
+        an :class:`~flawed.core.AnalysisGap`, and at least one stopped at a gap.
+        Those trace gaps are collected here: read them as "not proven absent",
+        and a gap's ``affected_function`` as where the trace stopped.  Filters
+        keep the gaps of the sinks they keep (``scope.sinks(kind="XSS").gaps``
+        covers XSS sinks only) and a union keeps both operands'; a slice or
+        ``group_by`` carries none.  Iteration, ``len`` and truthiness are
+        unchanged.
+
+        Example::
+
+            sinks = scope.sinks(kind="XSS")
+            for sink in sinks:
+                yield route.finding(f"input reaches {sink.expression}")
+            if not sinks and sinks.gaps:
+                ...  # could not tell -- not a clean "no XSS sink"
+        """
         locals()
         raise RuntimeError("Rule API surface requires Semantic Layer context")
 

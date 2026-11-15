@@ -107,6 +107,20 @@ _SCOPE_SEPARATOR = "\x1f"
 _SYNTHETIC_NODES = frozenset({"return", "yield", "if"})
 """Per-function synthetic value-flow nodes (L1 return / yield / branch-test targets)."""
 
+_SHARED_RECEIVERS = frozenset({"self", "cls"})
+"""Receiver names whose attribute paths (``self.x``) stay one node across methods."""
+
+_STORE_KINDS = frozenset(
+    {
+        FlowKind.ASSIGN,
+        FlowKind.ANNOTATED_ASSIGN,
+        FlowKind.AUGMENTED_ASSIGN,
+        FlowKind.ATTRIBUTE_WRITE,
+        FlowKind.UNPACK,
+    }
+)
+"""Edge kinds that store into their target (a read of ``obj.x`` is ``transform_input``)."""
+
 _MULTI_HOP_TIMEOUT_S = 2.0
 """Wall-clock timeout in seconds for multi-hop traversal."""
 
@@ -782,7 +796,11 @@ class IntraFunctionFlowTracer:
         frames.  A name is qualified by the function it is a local *of* under
         Python's scoping (see :meth:`_owner`): a ``nonlocal`` or closure read
         shares its enclosing function's node, a ``global`` stays unqualified.
-        Non-name expressions (``g.user``, ``self.x``) stay shared, as before.
+        A plain attribute path follows its root name: ``user.type`` of a local
+        ``user`` belongs to that function -- otherwise one function's
+        ``user.type`` flows into another's, even into a helper called before
+        the value exists.  Paths rooted at a global (``g.user``) or at the
+        ``self``/``cls`` receiver, and other non-name expressions, stay shared.
         """
         if fn_fqn is None:
             return expression
@@ -790,6 +808,8 @@ class IntraFunctionFlowTracer:
             owner: str | None = fn_fqn
         elif expression.isidentifier():
             owner = self._owner(fn_fqn, expression)
+        elif (root := _attribute_path_root(expression)) is not None:
+            owner = self._owner(fn_fqn, root)
         else:
             return expression
         return expression if owner is None else f"{expression}{_SCOPE_SEPARATOR}{owner}"
@@ -1264,7 +1284,69 @@ class IntraFunctionFlowTracer:
                     argument_keyword=argument.keyword,
                 )
             )
+            edges.extend(self._attribute_bridges(call, argument, param))
         return edges, gaps
+
+    def _attribute_bridges(
+        self,
+        call: CallEdge,
+        argument: CallArgument,
+        param: Parameter,
+    ) -> list[ValueFlowEdge]:
+        """Bridges for the attributes of an object passed as *argument* to *param*.
+
+        Each frame has its own ``obj.attr`` node (see :meth:`_scoped`), so frames
+        share an attribute only through the object actually passed: the callee's
+        ``param.attr`` reads the caller's ``argument.attr``, and a callee *store*
+        to ``param.attr`` is the caller's ``argument.attr`` once the call returns
+        -- whatever the two frames call the object.  A callee that only reads
+        ``param.attr`` writes nothing back: callee frames are shared by every
+        call, so a read-back would hand one caller's value to another's object.
+        """
+        callee_fqn = call.callee_fqn
+        if callee_fqn is None or not _is_plain_path(argument.expression):
+            return []
+        reads: dict[str, SourceSpan] = {}
+        writes: dict[str, SourceSpan] = {}
+        for edge in self._edges_by_fn.get(callee_fqn, ()):
+            if _attribute_path_root(edge.source_expr) == param.name:
+                reads.setdefault(edge.source_expr, edge.source_location)
+            if edge.kind in _STORE_KINDS and _attribute_path_root(edge.target_expr) == param.name:
+                writes.setdefault(edge.target_expr, edge.target_location)
+
+        def bridge(
+            source_expr: str,
+            source_location: SourceSpan,
+            target_expr: str,
+            target_location: SourceSpan,
+        ) -> ValueFlowEdge:
+            return ValueFlowEdge(
+                source_expr=source_expr,
+                source_location=source_location,
+                target_expr=target_expr,
+                target_location=target_location,
+                kind=FlowKind.ARGUMENT,
+                containing_function_fqn=None,
+                provenance=call.provenance,
+                callsite_callee_fqn=callee_fqn,
+                callsite_expr=call.call_expression,
+                argument_position=argument.position,
+                argument_keyword=argument.keyword,
+            )
+
+        def caller_path(callee_path: str) -> str:
+            attributes = callee_path.partition(".")[2]
+            return self._scoped(f"{argument.expression}.{attributes}", call.caller_fqn)
+
+        edges = [
+            bridge(caller_path(path), argument.location, self._scoped(path, callee_fqn), span)
+            for path, span in reads.items()
+        ]
+        edges.extend(
+            bridge(self._scoped(path, callee_fqn), span, caller_path(path), call.location)
+            for path, span in writes.items()
+        )
+        return edges
 
     def _return_call_edges(
         self,
@@ -1323,6 +1405,25 @@ def _without_lines(
     if not dead:
         return edges
     return tuple(edge for edge in edges if edge.source_location.line not in dead)
+
+
+def _attribute_path_root(expression: str) -> str | None:
+    """The root name of a plain attribute path (``user.type`` -> ``user``), else ``None``.
+
+    ``None`` for anything but ``name.attr[.attr...]`` (calls, subscripts and an
+    already-scoped node keep their spelling) and for a ``self``/``cls`` receiver.
+    """
+    root, dot, rest = expression.partition(".")
+    if not dot or root in _SHARED_RECEIVERS or not root.isidentifier():
+        return None
+    if not all(part.isidentifier() for part in rest.split(".")):
+        return None
+    return root
+
+
+def _is_plain_path(expression: str) -> bool:
+    """Whether *expression* is a name or a plain attribute path (``a``, ``a.b.c``)."""
+    return all(part.isidentifier() for part in expression.split("."))
 
 
 def _matching_parameter(

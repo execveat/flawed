@@ -247,7 +247,11 @@ class CodeScope:
         When *kind* is provided, returns only sinks with that provider-declared
         taxonomy value (for example ``"SQL_INJECTION"``).  Sinks are
         flow-sensitive: a declared sink call is returned only when at least one
-        input read in the same scope reaches the sink argument.
+        input read in the same scope reaches the sink argument.  A declared sink
+        the engine could not decide (its traces stopped at an analysis gap) is
+        not returned; the gaps are on the result's
+        :attr:`~flawed.collections.TaintSinkCollection.gaps`, so an empty result
+        with gaps means "could not tell", not "no sink".
         """
         locals()
         raise RuntimeError("Rule API surface requires Semantic Layer context")

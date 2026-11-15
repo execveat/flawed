@@ -83,13 +83,19 @@ class FakeTarget:
     expression: str
 
 
+@dataclass(frozen=True)
+class FakeTrace:
+    reachable: bool
+    gaps: tuple[object, ...] = ()
+
+
 class FakeReadValue:
     def __init__(self) -> None:
         self.flow_checks = 0
 
-    def flows_to(self, target: FakeTarget) -> bool:
+    def trace_flow_to(self, target: FakeTarget) -> FakeTrace:
         self.flow_checks += 1
-        return True
+        return FakeTrace(reachable=True)
 
 
 @dataclass(frozen=True)

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from flawed.blueprint import Blueprint
     from flawed.calls import CallSite, FnSelector
     from flawed.class_ import Class
+    from flawed.core import AnalysisGap
     from flawed.effects import Effect, EffectSelector
     from flawed.flow import ValueHandle
     from flawed.function import Decorator, Function
@@ -679,14 +680,22 @@ class ConcreteSafeGeneratedURLCollection(_CollectionOps["SafeGeneratedURL"]):
 
 
 class ConcreteTaintSinkCollection(_CollectionOps["TaintSink"]):
-    """Concrete filterable collection of flow-reached ``TaintSink`` objects."""
+    """Concrete filterable collection of flow-reached ``TaintSink`` objects.
+
+    Iteration yields only the declared sinks an input read is *proven* to reach.
+    A declared sink whose reachability the flow engine could not decide is left
+    out, and the gaps that stopped its traces are kept in :attr:`gaps` -- so an
+    empty collection with gaps means "could not tell", never "no sink".
+    """
 
     __slots__ = (
+        "_carried_gaps",
         "_cfg",
         "_flow_reached_cache",
         "_input_reads",
         "_items",
         "_safe_generated_urls",
+        "_undecided_gaps_cache",
         "_validated_values",
     )
 
@@ -705,9 +714,47 @@ class ConcreteTaintSinkCollection(_CollectionOps["TaintSink"]):
         self._validated_values = validated_values
         self._cfg = cfg
         self._flow_reached_cache: tuple[TaintSink, ...] | None = None
+        self._undecided_gaps_cache: tuple[AnalysisGap, ...] = ()
+        # Gaps of operands merged in by ``|``, whose undecided sinks are not items.
+        self._carried_gaps: tuple[AnalysisGap, ...] = ()
 
     def __iter__(self) -> Iterator[TaintSink]:
         return iter(self._flow_reached_items())
+
+    @property
+    def gaps(self) -> tuple[AnalysisGap, ...]:
+        """Gaps that left a declared sink in this collection undecided.
+
+        A declared sink is returned only when an input read is proven to reach
+        it.  When no read is proven to reach a sink and at least one read's
+        trace stopped at an analysis gap (an unresolved or opaque callee, a
+        missing value-flow node), the sink is not returned and those trace gaps
+        land here, deduplicated.  Empty when every declared sink was reached or
+        proven unreached (no path and no gap, or a validation/safe-URL proof).
+        The tracer records a gap for a call on the traced path it cannot see
+        into, library calls included, so gaps mean "not proven absent", and a
+        gap's ``affected_function`` is where the trace stopped.  Filters
+        (``of_kind``, ``where``, ``in_file``) and a union (``a | b``) keep the
+        gaps of the sinks they keep; a slice or ``group_by`` rebuilds from the
+        reached sinks and so carries none.
+        """
+        self._flow_reached_items()
+        if not self._carried_gaps:
+            return self._undecided_gaps_cache
+        from flawed._semantic._scope import dedupe_gaps
+
+        return dedupe_gaps((*self._undecided_gaps_cache, *self._carried_gaps))
+
+    def __or__(self, other: Self) -> Self:
+        """Union of the reached sinks; both operands' gaps are kept."""
+        merged = super().__or__(other)
+        merged._carried_gaps = (*self.gaps, *other.gaps)
+        return merged
+
+    def __repr__(self) -> str:
+        base = super().__repr__()
+        gaps = self.gaps
+        return f"{base} gaps={len(gaps)}" if gaps else base
 
     def __len__(self) -> int:
         return len(self._flow_reached_items())
@@ -771,29 +818,41 @@ class ConcreteTaintSinkCollection(_CollectionOps["TaintSink"]):
         if not self._input_reads:
             self._flow_reached_cache = ()
             return ()
-        result = tuple(
-            sink
-            for sink in self._items
-            if _sink_is_reachable(
+        reached: list[TaintSink] = []
+        undecided_gaps: list[AnalysisGap] = []
+        for sink in self._items:
+            is_reached, gaps = _sink_reachability(
                 sink,
                 self._input_reads,
                 self._safe_generated_urls,
                 self._validated_values,
                 self._cfg,
             )
-        )
+            if is_reached:
+                reached.append(sink)
+            else:
+                undecided_gaps.extend(gaps)
+        # Deferred: ``_scope`` imports this module at load time.
+        from flawed._semantic._scope import dedupe_gaps
+
+        result = tuple(reached)
+        self._undecided_gaps_cache = dedupe_gaps(tuple(undecided_gaps))
         self._flow_reached_cache = result
         return result
 
 
-def _sink_is_reachable(
+def _sink_reachability(
     sink: TaintSink,
     input_reads: tuple[InputRead, ...],
     safe_generated_urls: tuple[SafeGeneratedURL, ...],
     validated_values: tuple[ValidatedValue, ...],
     cfg: ControlFlowView | None,
-) -> bool:
-    """Check whether a sink is reached by any input read in scope.
+) -> tuple[bool, tuple[AnalysisGap, ...]]:
+    """Whether a sink is reached by any input read in scope, and what left it undecided.
+
+    Returns ``(True, ())`` for a reached sink.  For an unreached one the second
+    element holds the gaps of every read trace that stopped short -- empty when
+    the sink is proven unreached (no path, or a validation/safe-URL proof).
 
     Sinks whose provider ``when=`` predicate passed (``_predicate_validated``)
     use scope-coincidence over string-compatible reads.  This handles f-string,
@@ -805,11 +864,11 @@ def _sink_is_reachable(
     input read via the value-flow graph.
     """
     if _sink_target_is_safe_generated_url(sink, safe_generated_urls):
-        return False
+        return False, ()
     if _sink_target_is_validated(sink, input_reads, validated_values, cfg):
-        return False
+        return False, ()
     if _sink_target_is_validated_helper_return(sink, validated_values):
-        return False
+        return False, ()
 
     # Predicate-validated sinks: scope-coincidence is sufficient.
     try:
@@ -817,9 +876,17 @@ def _sink_is_reachable(
     except AttributeError:
         validated = False
     if validated:
-        return any(_input_read_can_satisfy_string_sink(read) for read in input_reads)
-    # No predicate validation: require proven flow.
-    return any(read.value.flows_to(sink.target) for read in input_reads)
+        return any(_input_read_can_satisfy_string_sink(read) for read in input_reads), ()
+    # No predicate validation: require proven flow.  ``trace_flow_to`` is the
+    # memoised query ``flows_to`` projects, so keeping its gaps costs nothing.
+    gaps: list[AnalysisGap] = []
+    target = sink.target
+    for read in input_reads:
+        trace = read.value.trace_flow_to(target)
+        if trace.reachable:
+            return True, ()
+        gaps.extend(trace.gaps)
+    return False, tuple(gaps)
 
 
 def _input_read_can_satisfy_string_sink(read: InputRead) -> bool:
