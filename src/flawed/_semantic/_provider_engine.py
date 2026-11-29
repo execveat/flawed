@@ -324,6 +324,7 @@ def clear_canonicalize_cache() -> None:
 from flawed._semantic._alias_resolution import _provider_fqn_aliases  # noqa: E402
 from flawed._semantic._matching import (  # noqa: E402
     _match_phase,
+    unresolved_lifecycle_hook_gaps,
     unresolved_route_decorator_gaps,
 )
 from flawed._semantic._router_groups import _extract_router_group_info  # noqa: E402
@@ -400,6 +401,9 @@ class ProviderEngine:
             # resolution path could type must surface as a gap, never vanish
             # (fidelity floor: honest gap > silent miss).
             gaps.extend(unresolved_route_decorator_gaps(idx, matches, active_providers))
+            # Same floor for lifecycle hooks: an untypeable hook receiver must
+            # not drop request-wide guards and reads without a trace.
+            gaps.extend(unresolved_lifecycle_hook_gaps(idx, matches, active_providers))
 
             return ProviderEngineResult(
                 active_provider_ids=tuple(provider.meta.id for provider in active_providers),

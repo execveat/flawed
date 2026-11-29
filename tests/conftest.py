@@ -566,6 +566,17 @@ def flask_factory_local_blueprint() -> RepoView:
 
 
 @pytest.fixture(scope="session")
+def flask_factory_registrar_hooks() -> RepoView:
+    """Analyze the semantic/flask_factory_registrar_hooks fixture.
+
+    The app exists only inside ``create_app`` and lifecycle hooks are attached
+    by registrar helpers that receive it as a parameter -- decorator and call
+    forms, one and two calls deep -- plus one registrar nobody calls.
+    """
+    return load_fixture("semantic/flask_factory_registrar_hooks")
+
+
+@pytest.fixture(scope="session")
 def flask_nested_blueprint() -> RepoView:
     """Analyze the semantic/flask_nested_blueprint fixture (FLAW-114)."""
     return load_fixture("semantic/flask_nested_blueprint")

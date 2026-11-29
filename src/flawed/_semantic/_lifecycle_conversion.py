@@ -129,8 +129,14 @@ def convert_lifecycle_match(
     match: ProviderMatch,
     functions_by_fqn: Mapping[str, Function],
     router_group_info_by_var: Mapping[str, RouterGroupInfo],
+    *,
+    idx: CodeIndex | None = None,
 ) -> LifecycleConversionResult:
-    """Convert one lifecycle-phase provider match into a hook observation."""
+    """Convert one lifecycle-phase provider match into a hook observation.
+
+    *idx* resolves the handler named by a call-form registration
+    (``app.after_request(fn)``) when it is a module-level or imported function.
+    """
     descriptor = match.descriptor
     if isinstance(descriptor, LifecycleDecoratorPattern):
         return _convert_decorator_match(
@@ -138,6 +144,7 @@ def convert_lifecycle_match(
             descriptor,
             functions_by_fqn,
             router_group_info_by_var,
+            idx,
         )
     if isinstance(descriptor, MiddlewareClassPattern):
         return _convert_middleware_class_match(match, descriptor, functions_by_fqn)
@@ -316,18 +323,34 @@ def _convert_decorator_match(
     descriptor: LifecycleDecoratorPattern,
     functions_by_fqn: Mapping[str, Function],
     router_group_info_by_var: Mapping[str, RouterGroupInfo],
+    idx: CodeIndex | None = None,
 ) -> LifecycleConversionResult:
     fact = match.source_fact
-    if not isinstance(fact, DecoratorFact):
-        return LifecycleConversionResult(hooks=())
-
-    handler = functions_by_fqn.get(fact.target_fqn)
-    if handler is None:
-        return LifecycleConversionResult(hooks=(), gaps=(_handler_gap(match, fact.target_fqn),))
+    if isinstance(fact, DecoratorFact):
+        handler = functions_by_fqn.get(fact.target_fqn)
+        if handler is None:
+            return LifecycleConversionResult(
+                hooks=(), gaps=(_handler_gap(match, fact.target_fqn),)
+            )
+    elif isinstance(fact, CallEdge) and descriptor.call_handler_arg is not None:
+        handler_expr = _positional_argument(fact, descriptor.call_handler_arg)
+        handler = _call_form_handler(fact, handler_expr, functions_by_fqn, idx)
+        if handler is None:
+            return LifecycleConversionResult(
+                hooks=(), gaps=(_handler_gap(match, handler_expr or "<missing argument>"),)
+            )
+    else:
+        return LifecycleConversionResult(hooks=(), gaps=(_unsupported_lifecycle_fact_gap(match),))
 
     group_info = _group_info_for_match(
         match.observed_fqn, descriptor.scope, router_group_info_by_var
     )
+    if descriptor.scope == "group" and group_info is None:
+        # A group-scoped hook whose router group cannot be identified applies
+        # to no route (``_hook_applies_to_route``): say so instead of dropping it.
+        return LifecycleConversionResult(
+            hooks=(), gaps=(*match.predicate_gaps, _unknown_hook_group_gap(match, handler.fqn))
+        )
     group = group_info.group if group_info is not None else None
     hook = LifecycleHook(
         handler=handler,
@@ -728,10 +751,12 @@ def _group_info_for_match(
     if receiver_fqn is None:
         return None
     info = router_group_info_by_var.get(receiver_fqn)
-    if info is None:
+    if info is None and ".<locals>." not in receiver_fqn:
+        # The leaf-name fallback recovers *imported aliases* of a module-level
+        # group.  A function-local receiver (a registrar's ``bp`` parameter) is
+        # whatever its caller passes, so binding it by name would credit the
+        # hook to an unrelated same-named group; leave it unresolved (a gap).
         info = _unique_router_group_with_same_leaf(receiver_fqn, router_group_info_by_var)
-    if info is None:
-        return None
     return info
 
 
@@ -758,6 +783,72 @@ def _unique_router_group_with_same_leaf(
     if len(matches) != 1:
         return None
     return matches[0]
+
+
+def _positional_argument(edge: CallEdge, position: int) -> str | None:
+    for argument in edge.arguments:
+        if argument.keyword is None and argument.position == position:
+            return argument.expression
+    return None
+
+
+def _call_form_handler(
+    edge: CallEdge,
+    expression: str | None,
+    functions_by_fqn: Mapping[str, Function],
+    idx: CodeIndex | None,
+) -> Function | None:
+    """Resolve the function a call-form registration passes as its handler.
+
+    Tries the caller's nested defs (``<caller>.<locals>.fn`` -- the registrar
+    idiom), then a same-module def, then an imported name via the symbol index.
+    Anything but a plain name (a lambda, ``obj.method``, a call result) stays
+    unresolved and becomes a gap at the call site.
+    """
+    if expression is None or not expression.isidentifier():
+        return None
+    candidates: list[str] = []
+    if edge.caller_fqn != "<module>":
+        candidates.append(f"{edge.caller_fqn}.<locals>.{expression}")
+    if idx is not None:
+        candidates.append(f"{idx.module_fqn_for_file(edge.location.file)}.{expression}")
+        imported = idx.symbols.resolve(expression, edge.location.file)
+        if imported is not None:
+            candidates.append(imported)
+    for candidate in candidates:
+        function = functions_by_fqn.get(candidate)
+        if function is not None:
+            return function
+    return None
+
+
+def _unsupported_lifecycle_fact_gap(match: ProviderMatch) -> AnalysisGap:
+    return AnalysisGap(
+        kind=GapKind.INTERPRETER_ERROR,
+        message=(
+            f"Lifecycle hook match on {match.observed_fqn} carries an unsupported "
+            f"source fact ({type(match.source_fact).__name__}); hook not attached"
+        ),
+        affected_file=match.location.file,
+        source_error="lifecycle_conversion: unsupported lifecycle source fact",
+        origin_phase="lifecycle_conversion",
+        origin_provider=match.provider_id,
+    )
+
+
+def _unknown_hook_group_gap(match: ProviderMatch, handler_fqn: str) -> AnalysisGap:
+    return AnalysisGap(
+        kind=GapKind.SYMBOL_UNRESOLVED,
+        message=(
+            f"Cannot identify the router group of lifecycle hook {handler_fqn} "
+            f"(registered via {match.observed_fqn}); it is attached to no route"
+        ),
+        affected_file=match.location.file,
+        affected_function=handler_fqn,
+        source_error="lifecycle_conversion: group-scoped hook receiver not a known router group",
+        origin_phase="lifecycle_conversion",
+        origin_provider=match.provider_id,
+    )
 
 
 def _handler_gap(match: ProviderMatch, target_fqn: str) -> AnalysisGap:

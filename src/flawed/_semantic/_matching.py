@@ -26,6 +26,9 @@ from flawed._index._types import (
     EdgeSource,
     ExtractionProvenance,
     FlowKind,
+    FunctionRecord,
+    Parameter,
+    ParameterKind,
     ResolutionStatus,
     SourceSpan,
     SymbolRef,
@@ -154,9 +157,11 @@ class _MatchingCache:
 
     __slots__ = (
         "_attributes_by_function",
+        "_call_edges_by_callee",
         "_call_edges_by_caller",
         "_class_by_fqn",
         "_file_by_module_fqn",
+        "_function_by_fqn",
         "_function_params",
         "_idx",
         "_module_fqns",
@@ -175,6 +180,8 @@ class _MatchingCache:
         self._module_level_vf_by_file: dict[str, list[ValueFlowEdge]] | None = None
         self._file_by_module_fqn: dict[str, str] | None = None
         self._call_edges_by_caller: dict[str, list[CallEdge]] | None = None
+        self._call_edges_by_callee: dict[str, list[CallEdge]] | None = None
+        self._function_by_fqn: dict[str, FunctionRecord] | None = None
         self._attributes_by_function: dict[str | None, list[AttributeAccess]] | None = None
         self._symbol_refs_by_file_line: dict[tuple[str, int], tuple[SymbolRef, ...]] | None = None
         self._class_by_fqn: dict[str, ClassRecord] | None = None
@@ -255,6 +262,24 @@ class _MatchingCache:
                     grouped.setdefault(edge.caller_fqn, []).append(edge)
             self._call_edges_by_caller = grouped
         return self._call_edges_by_caller
+
+    @property
+    def call_edges_by_callee(self) -> dict[str, list[CallEdge]]:
+        """Resolved call-graph edges grouped by callee FQN."""
+        if self._call_edges_by_callee is None:
+            grouped: dict[str, list[CallEdge]] = {}
+            for edge in self._idx.call_graph.edges:
+                if edge.callee_fqn is not None:
+                    grouped.setdefault(edge.callee_fqn, []).append(edge)
+            self._call_edges_by_callee = grouped
+        return self._call_edges_by_callee
+
+    @property
+    def function_by_fqn(self) -> dict[str, FunctionRecord]:
+        """Project function records keyed by fully qualified name."""
+        if self._function_by_fqn is None:
+            self._function_by_fqn = {fn.fqn: fn for fn in self._idx.functions}
+        return self._function_by_fqn
 
     @property
     def attributes_by_function(self) -> dict[str | None, list[AttributeAccess]]:
@@ -496,8 +521,16 @@ def _resolve_decorator_receiver_type(
 
 def _decorator_containing_fqn(fact: DecoratorFact, idx: CodeIndex) -> str | None:
     """Scope enclosing the decorated entity: the factory function FQN, or
-    ``None`` for module scope (value-flow key convention)."""
-    parent_scope = fact.target_fqn.rpartition(".")[0]
+    ``None`` for module scope (value-flow key convention).
+
+    L1 names a def nested in a function ``<outer>.<locals>.<name>``; the
+    enclosing scope is ``<outer>``, so the ``<locals>`` marker is dropped.
+    Without that, every decorator inside a factory or registrar function was
+    typed as if it sat at module scope -- its receiver (a factory-local app or a
+    registrar's ``app`` parameter) then resolved only by accident, when a
+    same-named module-level object happened to exist.
+    """
+    parent_scope = fact.target_fqn.rpartition(".")[0].removesuffix(".<locals>")
     return parent_scope if parent_scope in _get_cache(idx).function_params else None
 
 
@@ -590,6 +623,142 @@ def unresolved_route_decorator_gaps(
             )
         )
     return tuple(gaps)
+
+
+_HOOK_GAP_ORIGIN = "lifecycle_hook_matching"
+
+
+def unresolved_lifecycle_hook_gaps(
+    idx: CodeIndex,
+    matches: Sequence[ProviderMatch],
+    active_providers: Sequence[Provider],
+) -> tuple[AnalysisGap, ...]:
+    """Honest gaps for lifecycle-hook registrations no analysis could type.
+
+    A hook registered on a receiver whose class cannot be determined --
+    ``@target.before_request`` or ``target.after_request(fn)`` where ``target``
+    is a parameter no resolved caller types, or an object built somewhere the
+    resolvers cannot see -- matches no provider descriptor and so attaches to
+    no route.  Hooks are where request-wide guards (authentication, CSRF) and
+    request-wide input reads live, so a silent drop hides both.  This residual
+    scan, the lifecycle twin of ``unresolved_route_decorator_gaps``, turns that
+    class into ``SYMBOL_UNRESOLVED`` gaps.
+
+    Narrow by construction: only ``<identifier>.<method>`` registrations whose
+    method name is declared by an active provider's
+    ``LifecycleDecoratorPattern`` (the call form only for descriptors with
+    ``call_handler_arg``), only facts no provider matched, and only receivers
+    every typing path fails on -- a receiver typed to some unrelated class is
+    not a framework hook.  One gap per ``(receiver, file)``.
+    """
+    decorator_methods, call_methods = _lifecycle_registration_methods(active_providers)
+    if not decorator_methods:
+        return ()
+    sites = _untyped_hook_registration_sites(idx, matches, decorator_methods, call_methods)
+    gaps: list[AnalysisGap] = []
+    for (receiver, file), entries in sorted(sites.items()):
+        methods = ", ".join(sorted({method for _, method in entries}))
+        lines = sorted({line for line, _ in entries})
+        shown = ", ".join(f"line {n}" for n in lines[:_ROUTE_GAP_MAX_SITES])
+        if len(lines) > _ROUTE_GAP_MAX_SITES:
+            shown += ", ..."
+        gaps.append(
+            AnalysisGap(
+                kind=GapKind.SYMBOL_UNRESOLVED,
+                message=(
+                    f"Cannot type receiver '{receiver}' of {len(entries)} lifecycle-hook "
+                    f"registration(s) ({methods}) in {file}; those hooks are attached to "
+                    "no route"
+                ),
+                affected_file=file,
+                source_error=(
+                    f"{_HOOK_GAP_ORIGIN}: receiver untypeable after oracle, LEGB and "
+                    f"caller-argument resolution; {shown}"
+                ),
+                origin_phase="provider_matching",
+            )
+        )
+    return tuple(gaps)
+
+
+def _is_external_import(name: str, file: str, idx: CodeIndex) -> bool:
+    """Whether *name* in *file* is imported from outside the project.
+
+    An imported third-party module or object (``from sqlalchemy import event``
+    then ``@event.listens_for``) is not an app or router group the project
+    builds; provider aliases already cover the library objects that are.
+    """
+    resolved = idx.symbols.resolve(name, file)
+    if resolved is None:
+        return False
+    project_modules = _get_cache(idx).file_by_module_fqn
+    return resolved not in project_modules and resolved.rpartition(".")[0] not in project_modules
+
+
+def _lifecycle_registration_methods(
+    active_providers: Sequence[Provider],
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Method names registering a lifecycle hook as a decorator / as a call."""
+    decorator_methods: set[str] = set()
+    call_methods: set[str] = set()
+    for provider in active_providers:
+        for descriptor in _phase_descriptors(provider, ProviderPhase.LIFECYCLE):
+            if not isinstance(descriptor, LifecycleDecoratorPattern):
+                continue
+            for fqn in _descriptor_fqns(descriptor):
+                owner, _, method = fqn.rpartition(".")
+                if not owner:
+                    continue
+                decorator_methods.add(method)
+                if descriptor.call_handler_arg is not None:
+                    call_methods.add(method)
+    return frozenset(decorator_methods), frozenset(call_methods)
+
+
+def _untyped_hook_registration_sites(
+    idx: CodeIndex,
+    matches: Sequence[ProviderMatch],
+    decorator_methods: frozenset[str],
+    call_methods: frozenset[str],
+) -> dict[tuple[str, str], list[tuple[int, str]]]:
+    """Unmatched, untypeable hook registrations keyed by ``(receiver, file)``."""
+    matched_decorators = {
+        (m.source_fact.name, m.source_fact.location.file, m.source_fact.location.line)
+        for m in matches
+        if isinstance(m.source_fact, DecoratorFact)
+    }
+    matched_calls = {
+        (m.source_fact.location.file, m.source_fact.location.line, m.source_fact.location.column)
+        for m in matches
+        if isinstance(m.source_fact, CallEdge)
+    }
+    sites: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    for fact in idx.decorators:
+        receiver, sep, method = fact.name.partition(".")
+        if not sep or method not in decorator_methods or not receiver.isidentifier():
+            continue
+        if (fact.name, fact.location.file, fact.location.line) in matched_decorators:
+            continue
+        if _is_external_import(receiver, fact.location.file, idx):
+            continue
+        containing_fqn = _decorator_containing_fqn(fact, idx)
+        if _resolve_decorator_receiver_type(receiver, containing_fqn, fact, idx) is not None:
+            continue
+        sites.setdefault((receiver, fact.location.file), []).append((fact.location.line, method))
+    for edge in idx.call_graph.edges:
+        callee = _call_callee_expr(edge.call_expression) if edge.call_expression else None
+        parts = _dotted_name_parts(callee) if callee is not None else None
+        if parts is None or len(parts) != 2 or parts[1] not in call_methods:
+            continue
+        location = edge.location
+        if (location.file, location.line, location.column) in matched_calls:
+            continue
+        if _is_external_import(parts[0], location.file, idx):
+            continue
+        if _resolve_call_receiver_type(edge, idx) is not None:
+            continue
+        sites.setdefault((parts[0], location.file), []).append((location.line, parts[1]))
+    return sites
 
 
 def _match_phase(
@@ -771,7 +940,14 @@ def _match_descriptor(  # noqa: PLR0911, PLR0912  — one return per descriptor 
     idx: CodeIndex,
     aliases: dict[str, str],
 ) -> tuple[ProviderMatch, ...]:
-    if isinstance(descriptor, RouteDecorator | LifecycleDecoratorPattern) or (
+    if isinstance(descriptor, LifecycleDecoratorPattern):
+        # Decorator form (``@app.after_request``) and, when the descriptor says
+        # the call registers a handler, the call form (``app.after_request(fn)``).
+        return (
+            *_match_decorator_descriptor(provider, phase, descriptor, idx, aliases),
+            *_match_lifecycle_call_descriptor(provider, phase, descriptor, idx, aliases),
+        )
+    if isinstance(descriptor, RouteDecorator) or (
         isinstance(descriptor, SecurityCheckPattern) and descriptor.kind is CheckKind.DECORATOR
     ):
         return _match_decorator_descriptor(provider, phase, descriptor, idx, aliases)
@@ -982,6 +1158,100 @@ def _match_decorator_descriptor(
                     )
                 )
                 break
+        else:
+            subclass_match = _decorator_subclass_match(fact, descriptor_fqns, idx, aliases)
+            if subclass_match is not None:
+                observed_fqn, canonical_fqn = subclass_match
+                matches.append(
+                    _make_match(provider, phase, descriptor, fact, observed_fqn, canonical_fqn)
+                )
+    return tuple(matches)
+
+
+def _decorator_subclass_match(
+    fact: DecoratorFact,
+    descriptor_fqns: frozenset[str],
+    idx: CodeIndex,
+    aliases: dict[str, str],
+) -> tuple[str, str] | None:
+    """Match ``@recv.attr`` when ``recv`` is typed to a project *subclass* of a
+    descriptor owner (``app = MyApp(...)`` with ``class MyApp(FrameworkApp)``).
+
+    The typed candidate ``<Subclass>.attr`` canonicalises to nothing a provider
+    declares, so the inherited registration method went unmatched.  Returns
+    ``(observed_fqn, canonical_descriptor_fqn)`` or ``None``.
+    """
+    receiver, sep, attr = fact.name.partition(".")
+    if not sep or "." in attr or not receiver.isidentifier() or not attr.isidentifier():
+        return None
+    class_fqn = _resolve_decorator_receiver_type(
+        receiver, _decorator_containing_fqn(fact, idx), fact, idx
+    )
+    if class_fqn is None:
+        return None
+    canonical = _inherited_descriptor_fqn(class_fqn, attr, descriptor_fqns, idx, aliases)
+    return None if canonical is None else (f"{class_fqn}.{attr}", canonical)
+
+
+def _inherited_descriptor_fqn(
+    class_fqn: str,
+    method: str,
+    descriptor_fqns: frozenset[str],
+    idx: CodeIndex,
+    aliases: dict[str, str],
+) -> str | None:
+    """The descriptor ``Owner.method`` that *class_fqn* inherits, if exactly one."""
+    inherited = [
+        fqn
+        for fqn in sorted(descriptor_fqns)
+        if fqn.rpartition(".")[2] == method
+        and _fqn_extends_any(class_fqn, frozenset({fqn.rpartition(".")[0]}), idx, aliases)
+    ]
+    return inherited[0] if len(inherited) == 1 else None
+
+
+def _match_lifecycle_call_descriptor(
+    provider: Provider,
+    phase: ProviderPhase,
+    descriptor: LifecycleDecoratorPattern,
+    idx: CodeIndex,
+    aliases: dict[str, str],
+) -> tuple[ProviderMatch, ...]:
+    """Match the call form of a lifecycle registration (``app.after_request(fn)``).
+
+    Only descriptors with ``call_handler_arg`` set participate: for them the
+    method called directly registers its argument as the hook, exactly like the
+    decorator form.  The callee resolves by alias canonicalisation first and,
+    failing that, by typing the receiver (``_resolve_call_receiver_type``, which
+    reaches factory-local apps and registrar parameters typed from their callers).
+    """
+    if descriptor.call_handler_arg is None:
+        return ()
+    descriptor_fqns = frozenset(_descriptor_fqns(descriptor))
+    methods = {fqn.rpartition(".")[2] for fqn in descriptor_fqns}
+    matches: list[ProviderMatch] = []
+    for edge in idx.call_graph.edges:
+        if edge.callee_fqn is None:
+            continue
+        method = edge.callee_fqn.rpartition(".")[2]
+        if method not in methods:
+            continue
+        canonical_fqn = canonicalize_fqn(edge.callee_fqn, aliases)
+        if canonical_fqn not in descriptor_fqns:
+            receiver_class = _resolve_call_receiver_type(edge, idx)
+            if receiver_class is None:
+                continue
+            canonical_fqn = canonicalize_fqn(f"{receiver_class}.{method}", aliases)
+            if canonical_fqn not in descriptor_fqns:
+                inherited = _inherited_descriptor_fqn(
+                    receiver_class, method, descriptor_fqns, idx, aliases
+                )
+                if inherited is None:
+                    continue
+                canonical_fqn = inherited
+        matches.append(
+            _make_match(provider, phase, descriptor, edge, edge.callee_fqn, canonical_fqn)
+        )
     return tuple(matches)
 
 
@@ -1529,6 +1799,8 @@ def _resolve_variable_class(
     before: SourceSpan,
     file: str,
     idx: CodeIndex,
+    *,
+    _depth: int = 0,
 ) -> str | None:
     """Resolve a local variable to the FQN of its constructor class.
 
@@ -1548,7 +1820,7 @@ def _resolve_variable_class(
         # module-level while read from function scope, or imported.  Walk the
         # remaining LEGB rungs (FLAW-411) — strictly additive.
         return _resolve_nonlocal_variable_class(
-            variable_name, containing_function_fqn, before, file, idx
+            variable_name, containing_function_fqn, before, file, idx, _depth=_depth
         )
     class_name = _extract_constructor_class_name(edge.source_expr)
     if class_name is None:
@@ -1566,6 +1838,8 @@ def _resolve_nonlocal_variable_class(
     before: SourceSpan,
     file: str,
     idx: CodeIndex,
+    *,
+    _depth: int = 0,
 ) -> str | None:
     """Resolve a receiver with no scope-local constructor via its defining scope.
 
@@ -1587,13 +1861,20 @@ def _resolve_nonlocal_variable_class(
     yields exactly ONE constructor class for the name — re-assignment from a
     different constructor, or any non-constructor binding, means we cannot know
     the type and must not fabricate one.
+
+    A name that is an unrebound *parameter* of the enclosing function is typed
+    from its callers instead (``_resolve_parameter_class_from_callers``): the
+    app-factory idiom ``create_app() -> init_hooks(app)`` passes the only typed
+    binding of the app object into a registrar as an argument.
     """
     if containing_function_fqn is None:
         # Module-scope use: the original lookup already searched module scope;
         # only the import rung below can add information.
         pass
     elif _is_local_shadowed_name_before(variable_name, containing_function_fqn, before, idx):
-        return None
+        return _resolve_parameter_class_from_callers(
+            variable_name, containing_function_fqn, before, idx, depth=_depth
+        )
     else:
         module_local = _unambiguous_module_ctor_class(variable_name, file, idx)
         if module_local is not None:
@@ -1608,6 +1889,98 @@ def _resolve_nonlocal_variable_class(
     if defining_file is None:
         return None
     return _unambiguous_module_ctor_class(defined_name, defining_file, idx)
+
+
+_PARAMETER_TYPING_MAX_DEPTH = 4
+"""Caller hops followed when typing a parameter from its call sites.
+
+Bounds ``create_app -> init_a(app) -> init_b(app) -> ...`` registrar chains and
+guarantees termination on recursive call cycles."""
+
+_UNBINDABLE_PARAMETER_KINDS = frozenset({ParameterKind.VAR_POSITIONAL, ParameterKind.VAR_KEYWORD})
+
+
+def _resolve_parameter_class_from_callers(
+    name: str,
+    function_fqn: str,
+    before: SourceSpan,
+    idx: CodeIndex,
+    *,
+    depth: int,
+) -> str | None:
+    """Type an unrebound parameter *name* of *function_fqn* from its call sites.
+
+    An object constructed in one function and handed to another as an argument
+    has no constructor binding in the callee's scope, so a receiver such as the
+    ``app`` in ``def init_hooks(app): @app.before_request ...`` stayed untyped
+    and every provider descriptor keyed on its class silently failed to match.
+    The only typed binding is in the caller (``app = AppClass(__name__)`` inside an
+    app factory), so this resolves the argument bound to the parameter at every
+    resolved call site, in the caller's own scope, recursively up to
+    ``_PARAMETER_TYPING_MAX_DEPTH`` hops.
+
+    Never fabricates a type: returns ``None`` unless the function has at least
+    one resolved call site and *every* call site binds the parameter to a plain
+    name that resolves to one and the same class.  Methods are skipped (bound
+    calls shift positional binding by the receiver), as are ``*args``/``**kw``
+    parameters and parameters rebound in the body before *before*.
+    """
+    if depth >= _PARAMETER_TYPING_MAX_DEPTH:
+        return None
+    parameter = _caller_typeable_parameter(name, function_fqn, before, idx)
+    call_sites = _get_cache(idx).call_edges_by_callee.get(function_fqn, ())
+    if parameter is None or not call_sites:
+        return None
+    resolved: set[str] = set()
+    for call in call_sites:
+        argument = _argument_bound_to(call, parameter)
+        if argument is None or not argument.isidentifier():
+            return None
+        caller_scope = None if call.caller_fqn == "<module>" else call.caller_fqn
+        class_fqn = _resolve_variable_class(
+            argument, caller_scope, call.location, call.location.file, idx, _depth=depth + 1
+        )
+        if class_fqn is None:
+            return None
+        resolved.add(class_fqn)
+        if len(resolved) > 1:
+            return None
+    return resolved.pop()
+
+
+def _caller_typeable_parameter(
+    name: str,
+    function_fqn: str,
+    before: SourceSpan,
+    idx: CodeIndex,
+) -> Parameter | None:
+    """The parameter *name* of plain function *function_fqn*, if still unrebound
+    at *before* and bindable from a call site (not ``*args``/``**kwargs``)."""
+    cache = _get_cache(idx)
+    function = cache.function_by_fqn.get(function_fqn)
+    if function is None or function_fqn.rpartition(".")[0] in cache.class_by_fqn:
+        return None
+    parameter = next((p for p in function.params if p.name == name), None)
+    if parameter is None or parameter.kind in _UNBINDABLE_PARAMETER_KINDS:
+        return None
+    rebound = any(
+        edge.target_expr == name and _span_starts_not_after(edge.target_location, before)
+        for edge in cache.value_flow_by_function.get(function_fqn, ())
+    )
+    return None if rebound else parameter
+
+
+def _argument_bound_to(call: CallEdge, parameter: Parameter) -> str | None:
+    """The argument expression *call* binds to *parameter*, or ``None``."""
+    for argument in call.arguments:
+        if argument.keyword == parameter.name:
+            return argument.expression
+    if parameter.kind is ParameterKind.KEYWORD_ONLY:
+        return None
+    for argument in call.arguments:
+        if argument.keyword is None and argument.position == parameter.position:
+            return argument.expression
+    return None
 
 
 def _unambiguous_module_ctor_class(name: str, file: str, idx: CodeIndex) -> str | None:

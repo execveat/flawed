@@ -713,6 +713,16 @@ class LifecycleDecoratorPattern:
     further request handling is stopped").  So a hook arm that returns ``None``
     -- or falls off the end -- lets the handler run.
     """
+    call_handler_arg: int | None = None
+    """Positional index of the handler when the same method is *called* directly.
+
+    Most frameworks accept the registration both as a decorator
+    (``@app.after_request``) and as a plain call (``app.after_request(fn)``,
+    ``app.register_error_handler(404, fn)``).  When set, a call to this FQN
+    registers the function named by that positional argument as the hook;
+    ``None`` means the call form registers nothing (e.g. ``errorhandler(404)``
+    only *returns* a decorator).
+    """
 
 
 @dataclass(frozen=True)

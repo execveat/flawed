@@ -488,22 +488,26 @@ class FlaskProvider(Provider):
         LifecycleDecoratorPattern(
             fqn="flask.Flask.before_request",
             hook_type=HookType.BEFORE_HANDLER,
+            call_handler_arg=0,
             scope="global",
             none_continues=True,
         ),
         LifecycleDecoratorPattern(
             fqn="flask.Flask.after_request",
             hook_type=HookType.AFTER_HANDLER,
+            call_handler_arg=0,
             scope="global",
         ),
         LifecycleDecoratorPattern(
             fqn="flask.Flask.teardown_request",
             hook_type=HookType.TEARDOWN,
+            call_handler_arg=0,
             scope="global",
         ),
         LifecycleDecoratorPattern(
             fqn="flask.Flask.teardown_appcontext",
             hook_type=HookType.TEARDOWN,
+            call_handler_arg=0,
             scope="global",
         ),
         LifecycleDecoratorPattern(
@@ -511,21 +515,30 @@ class FlaskProvider(Provider):
             hook_type=HookType.ON_ERROR,
             scope="global",
         ),
+        LifecycleDecoratorPattern(
+            fqn="flask.Flask.register_error_handler",
+            hook_type=HookType.ON_ERROR,
+            scope="global",
+            call_handler_arg=1,
+        ),
         # -- Blueprint-scoped hooks ------------------------------------
         LifecycleDecoratorPattern(
             fqn="flask.Blueprint.before_request",
             hook_type=HookType.BEFORE_HANDLER,
+            call_handler_arg=0,
             scope="group",
             none_continues=True,
         ),
         LifecycleDecoratorPattern(
             fqn="flask.Blueprint.after_request",
             hook_type=HookType.AFTER_HANDLER,
+            call_handler_arg=0,
             scope="group",
         ),
         LifecycleDecoratorPattern(
             fqn="flask.Blueprint.teardown_request",
             hook_type=HookType.TEARDOWN,
+            call_handler_arg=0,
             scope="group",
         ),
         LifecycleDecoratorPattern(
@@ -533,16 +546,24 @@ class FlaskProvider(Provider):
             hook_type=HookType.ON_ERROR,
             scope="group",
         ),
+        LifecycleDecoratorPattern(
+            fqn="flask.Blueprint.register_error_handler",
+            hook_type=HookType.ON_ERROR,
+            scope="group",
+            call_handler_arg=1,
+        ),
         # -- Blueprint hooks registered at app scope -------------------
         LifecycleDecoratorPattern(
             fqn="flask.Blueprint.before_app_request",
             hook_type=HookType.BEFORE_HANDLER,
+            call_handler_arg=0,
             scope="global",
             none_continues=True,
         ),
         LifecycleDecoratorPattern(
             fqn="flask.Blueprint.after_app_request",
             hook_type=HookType.AFTER_HANDLER,
+            call_handler_arg=0,
             scope="global",
         ),
         # -- Per-request hook (not a decorator on the class) -----------

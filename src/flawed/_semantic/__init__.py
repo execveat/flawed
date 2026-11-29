@@ -1177,7 +1177,7 @@ def _collect_non_route_observation(
             result.conditions_by_function[fqn].extend(conditions)
     elif match.phase is ProviderPhase.LIFECYCLE:
         lifecycle_result = convert_lifecycle_match(
-            match, functions_by_fqn, router_group_info_by_var
+            match, functions_by_fqn, router_group_info_by_var, idx=idx
         )
         result.gaps.extend(lifecycle_result.gaps)
         result.lifecycle_hooks.extend(lifecycle_result.hooks)
