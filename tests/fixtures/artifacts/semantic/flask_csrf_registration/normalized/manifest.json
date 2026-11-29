@@ -28,7 +28,7 @@
     }
   ],
   "producer": "pipeline",
-  "producer_version": "0.6.2",
+  "producer_version": "0.6.3",
   "schema_version": 1,
   "written_artifacts": [
     {
@@ -82,13 +82,13 @@
     {
       "description": "Fatal and non-fatal extraction errors.",
       "path": "errors.jsonl",
-      "record_count": 0,
+      "record_count": 5,
       "status": "written"
     },
     {
       "description": "Declared-type facts from type-enrichment probes.",
       "path": "type_enrichment.jsonl",
-      "record_count": 0,
+      "record_count": 5,
       "status": "written"
     },
     {

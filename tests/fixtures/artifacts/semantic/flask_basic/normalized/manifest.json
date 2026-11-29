@@ -28,7 +28,7 @@
     }
   ],
   "producer": "pipeline",
-  "producer_version": "0.6.2",
+  "producer_version": "0.6.3",
   "schema_version": 1,
   "written_artifacts": [
     {
@@ -82,7 +82,7 @@
     {
       "description": "Fatal and non-fatal extraction errors.",
       "path": "errors.jsonl",
-      "record_count": 81,
+      "record_count": 146,
       "status": "written"
     },
     {
