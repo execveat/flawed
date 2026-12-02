@@ -203,7 +203,7 @@ wheels = [
 
 [[package]]
 name = "flawed"
-version = "0.7.2"
+version = "0.7.3"
 source = { editable = "." }
 dependencies = [
     { name = "astroid" },

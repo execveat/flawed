@@ -6,6 +6,52 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-02
+
+### Upgrading
+
+- The cache format changed. The first run on each repository rebuilds it.
+- `Provenance.interpreter` is renamed to `Provenance.origin_phase`.
+- Some `flows_to` results change from `True` to `False`, because local variables
+  no longer leak between functions. Check `FlowTrace.gaps` when a result is `False`.
+- `request.authorization` and similar Flask attributes are now `Header(...)` inputs.
+- `--json` output lists ambient gaps once, in `gap_summary`, instead of on every
+  finding.
+
+### Added
+
+- `flawed shell`: an IPython session with the repo, rules and findings loaded.
+  `%rerun` reruns the rules you edited. Requires `pip install "flawed[shell]"`.
+- `flawed new-rule` creates a rule template. `flawed routes` lists routes and
+  their gaps.
+- `flawed explore` options: `--severity`, `--min-severity`, `--path`, `-C N`.
+- `--rules-dir` can be a package, so rules can import shared helpers.
+- `open_repo()` saves its index to disk and reuses it.
+- Flask-RESTX routes: `@ns.route`, `api.add_resource`, namespace prefixes.
+- ORM attribute writes followed by a commit are `DB_WRITE` effects.
+- Provisional API for CSRF-style exemptions: `Condition.relaxes()`,
+  `Condition.continues_after()`, `Route.protected_by()`, `Effect.exempts`. These
+  may change.
+- `FlowTrace.ruled_out_by`, `TaintSinkCollection.gaps`,
+  `FindingCollection.gap_summary`.
+
+### Fixed
+
+- Several reads from the same request container (`request.form["a"]`,
+  `request.form["b"]`) are tracked separately. Before, earlier reads were lost.
+- Subscript keys are tracked: `USERS[request.args["id"]]` depends on `id`.
+- Hooks such as `before_request` and error handlers registered inside app-factory
+  helpers now apply to the app's routes.
+- An incremental rebuild gives the same result as a full build.
+- `scope.sinks()` reports gaps instead of dropping sinks it could not decide.
+- More code that cannot be analyzed is reported as a gap instead of skipped.
+
+### Known issues
+
+- A variable assigned twice in a function carries both values at every use.
+- A call to a project function is treated as depending on its arguments, even when
+  it returns a constant.
+
 ## [0.7.2] - 2026-06-07
 
 ### Added
@@ -80,7 +126,8 @@ Initial public release — flawed as a Python library.
   conservative (a negative means "not proven", never "provably safe").
 - Per-repository Layer 1 index caching, so repeat runs skip extraction.
 
-[Unreleased]: https://github.com/execveat/flawed/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/execveat/flawed/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/execveat/flawed/releases/tag/v0.7.3
 [0.7.2]: https://github.com/execveat/flawed/releases/tag/v0.7.2
 [0.7.1]: https://github.com/execveat/flawed/releases/tag/v0.7.1
 [0.7.0]: https://github.com/execveat/flawed/releases/tag/v0.7.0
